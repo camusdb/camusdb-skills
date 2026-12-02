@@ -43,7 +43,7 @@ value comes from the code's documented meaning.
 | `CADB0096` | `InvalidInformationSchema` | Reserved, invalid information-schema state. | Investigate. | Operator† |
 | `CADB0097` | `InvalidPageLength` | Reserved, low-level page length. | Investigate storage. | Operator† |
 | `CADB0098` | `InvalidPageChecksum` | Reserved, low-level checksum mismatch. | Investigate storage. | Operator† |
-| `CADB0099` | `InvalidInternalOperation` | Unexpected internal state: planner, replicated index shape, row vanished during update, forwarder response. | Capture the statement and logs. Report it. | Operator |
+| `CADB0099` | `InvalidInternalOperation` | Unexpected internal state: planner, replicated index shape, row vanished during update, forwarder response. Also a node whose `key_range_sharding` disagrees with the routing of a table it opens. | Capture the statement and logs. Report it. | Operator |
 
 ## CADB03xx: integrity constraints
 
@@ -155,7 +155,7 @@ value comes from the code's documented meaning.
 
 | Code | Name | Meaning | Typical fix | Retry |
 | --- | --- | --- | --- | --- |
-| `CADB0600` | `InvalidConfig` | Invalid or missing config file, wrong mode, bad ports or peers, invalid transaction, locking, priority, prepared-statement, statistics, TTL, spill, large-value, diagnostics, parser-cache, or regex settings, unknown keys, or unsupported `kahuna` options. Also a `key_range_sharding` value that disagrees with the cluster's recorded routing mode (the node refuses to start). Also a `SET CLUSTER SETTING` that breaks a cross-field invariant. | Read the message; it names the setting(s). Fix and restart, or choose a valid value. | No† |
+| `CADB0600` | `InvalidConfig` | Invalid or missing config file, wrong mode, bad ports or peers, invalid transaction, locking, priority, prepared-statement, statistics, TTL, spill, large-value, diagnostics, parser-cache, or regex settings, unknown keys, or unsupported `kahuna` options. Also a `key_range_sharding` value that disagrees with the cluster's recorded routing mode (the node refuses to start). Also a `SET CLUSTER SETTING` that breaks a cross-field invariant, with HTTP 400. | Read the message; it names the setting(s). Fix and restart, or choose a valid value. | No† |
 
 ## CADB07xx: backup and point-in-time recovery
 

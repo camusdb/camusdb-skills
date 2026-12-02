@@ -378,7 +378,7 @@ Prefer SQL endpoints. They share the parser and executor with the engine tests.
 | `CADB0516` | Log in again. |
 | `CADB0517` | Missing privilege. Do not retry. |
 
-Switch on `code`, never on `message`. Many domain errors use HTTP 500. Authentication, authorization, validation, not-found, conflict, and rate-limit errors use their matching status.
+Switch on `code`, never on `message`. Several codes share one status. Validation, not-found, authentication, authorization, conflict, and rate-limit errors use a 4xx status. The retry codes `CADB0502`, `CADB0504`, and `CADB0505` use HTTP 409. Internal errors use HTTP 500.
 Foreign-key violations use HTTP 409. Invalid foreign-key definitions use HTTP 400.
 
 ## curl walkthrough

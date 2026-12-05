@@ -187,8 +187,9 @@ Rules for these queries:
 - `ORDER BY` can use a column that the `SELECT` list does not project.
 - `LIMIT` accepts a parameter, such as `LIMIT @k`. The bound still applies.
 - `OFFSET` pages cost more. CamusDB keeps `offset + limit` rows in the `topk`.
-- A computed `ORDER BY` expression with `GROUP BY` fails with
-  `CADB0400 InvalidInput`. Project the value first, then sort by the alias.
+- In a grouped query, an `ORDER BY` expression that is in neither the select
+  list nor `GROUP BY` fails with `CADB0400 InvalidInput`. Project the value
+  first, then sort by the alias.
 - Distance thresholds work as filters, for example
   `WHERE l2_distance(embedding, @q) < 0.5`. The filter still computes the
   distance for every candidate row.
@@ -200,19 +201,22 @@ EXPLAIN SELECT id FROM docs ORDER BY l2_distance(embedding, @q) LIMIT 10;
 ```
 
 Look for a `topk` row with detail `k: 10, l2_distance(…) ASC`. A `topk` holds at
-most `offset + limit` rows. With spill on, it moves to disk only when those rows
-pass `spill_threshold_bytes`.
+most `offset + limit` rows. Spill to disk is on by default on the server
+(`spill_enabled`). The `topk` changes to an external sort only when its rows
+pass `spill_threshold_bytes` (256 MiB).
 
 A `sort` row means the bound did not apply. CamusDB keeps the full sort when:
 
 - `LIMIT` is missing, unknown, or negative.
 - `OFFSET` is negative.
 - `offset + limit` overflows or exceeds the maximum 32-bit integer.
-- Spill is enabled and `offset + limit` exceeds `spill_threshold_rows`.
+- Spill is on and `offset + limit` exceeds `spill_threshold_rows` (500,000 by
+  default).
 - An aggregate sits between the sort and the limit.
 
 `EXPLAIN (ANALYZE)` runs the query. The scan row reports every examined row in
-`rows_read`. The `topk` row reports only the rows it kept.
+`rows_read`. The `topk` row reports only the rows it kept. `actual_time_ms`
+gives the time of each operator with its inputs.
 
 ## Performance rules
 
@@ -267,7 +271,9 @@ LIMIT 10;
 ## Limits
 
 - No approximate index: no HNSW, no IVF, no quantization.
-- No vector index type. An ordinary index cannot serve a distance sort.
+- No vector index type. An ordinary index cannot serve a distance sort, and
+  neither can an expression index: its expression reads only the indexed row,
+  and a distance depends on the query vector.
 - A GIN index does not help. It needs a `jsonb` column.
 - No native vector type. The dimension lives only in the `CHECK`.
 - No distributed top-k.
@@ -322,3 +328,5 @@ LIMIT 10;
   - https://camusdb.github.io/docs/grpc-api (gRPC `bytes_value` encoding)
   - https://camusdb.github.io/docs/joins-and-subqueries (`LATERAL` sources)
   - https://camusdb.github.io/docs/explain
+  - https://camusdb.github.io/docs/spill-to-disk (bounded sorts)
+  - https://camusdb.github.io/docs/sql-indexes#expression-indexes

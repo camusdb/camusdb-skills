@@ -15,6 +15,7 @@ you explain why a transaction conflicted.
 - Lock types
 - Conflict resolution
 - Schema pinning
+- Schema changes in a transaction
 - Where to set each option
 - Server settings
 
@@ -65,7 +66,7 @@ FOR UPDATE`, or a single `UPDATE ... SET v = f(v)`.
 
 | Mode | How it works | Use for |
 | --- | --- | --- |
-| Serializable read-only | One HLC snapshot fixed at `BEGIN`. No locks. A client can resume it across requests with the transaction id. | Reports, multi-step reads, snapshots across partitions |
+| Serializable read-only | One HLC snapshot, fixed when `SET TRANSACTION ... READ ONLY` runs, or at the start when the client starts it read-only. No locks. A client can resume it across requests with the transaction id. | Reports, multi-step reads, snapshots across partitions |
 | Serializable read-write | MVCC plus shared point locks, shared range locks, and exclusive key protection on writes. Optimistic mode validates single-key reads at commit instead of locking them. | Read-then-write invariants |
 
 A read-only transaction creates no mutation and does not take the conflict
@@ -78,6 +79,37 @@ SELECT COUNT(*) FROM orders WHERE status = 'open';
 SELECT SUM(total) FROM orders WHERE status = 'open';
 COMMIT;
 ```
+
+To start it read-only from the client, send `"transactionMode": "ReadOnly"` over
+HTTP, or `TRANSACTION_MODE_READ_ONLY` over gRPC.
+
+A read-only transaction refuses these statements with `CADB0849
+ReadOnlyTransaction` before they change anything. The refusal aborts the
+transaction.
+
+- `INSERT` (with `ON CONFLICT` or `SELECT`), `UPSERT`, `UPDATE`, `DELETE`, and
+  the joined forms `UPDATE ... FROM` and `DELETE ... USING`.
+- `CREATE TABLE ... AS` and other schema statements, such as `CREATE TABLE` or
+  `TRUNCATE`.
+- `COMMENT ON` and `REFRESH MATERIALIZED VIEW`.
+- `nextval()` and `setval()`.
+
+`SELECT ... FOR UPDATE` gives `CADB0400` instead. The same rules apply to an
+autocommit statement that asks for a read-only transaction, and to the SQL of
+triggers and procedures. An autocommit `SELECT` that asks for no mode can still
+call `nextval()`.
+
+Mode rules:
+
+- A `SET TRANSACTION ISOLATION LEVEL` that names neither `READ ONLY` nor
+  `READ WRITE` keeps the current mode.
+- After the snapshot is fixed, `SET TRANSACTION ... READ WRITE` gives
+  `CADB0400`. Start a read-write transaction for the writes.
+- A Read Committed read-only transaction started from the client is different.
+  `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE` as its first
+  statement makes it Serializable and writable.
+- Server-level statements, such as `CREATE DATABASE` or `GRANT`, run outside any
+  transaction. The mode does not apply to them.
 
 ## Reads at a statement snapshot
 
@@ -214,13 +246,30 @@ time. The lifetime cap is.
 
 ## Conflict resolution
 
-- CamusDB uses a deterministic ordering, called wait-die. An older transaction
-  may wait. A younger transaction that would create a cycle aborts and must
-  retry.
-- A transaction that holds no lock and staged no write can safely wait for a
-  short in-flight writer.
-- One lock wait is capped by `lock_wait_deadline_ms` (default `500`). Past that,
-  CamusDB reports a retryable error, `CADB0502` or `CADB0504`.
+CamusDB orders lock waits by age, a rule called wait-die. It applies at both
+isolation levels to a pessimistic write and to a plain `FOR UPDATE` that meet a
+held row lock:
+
+- A transaction waits if it is older than the holder, or if it holds no lock and
+  staged no write yet.
+- A younger transaction that already holds a lock or a staged write fails at
+  once with `CADB0502`. A lock from an earlier `FOR UPDATE` counts, even if the
+  row did not change.
+- A transaction's age starts at its first read or write, not at `BEGIN`. The
+  transaction that ran `BEGIN` first can be the younger one.
+- At Serializable, an `UPDATE` locks the row for its read before it locks it for
+  the write. So an `UPDATE` can fail at once with `CADB0502` when an older
+  transaction read the row, even as the first statement of its transaction.
+- If the holder commits or rolls back in time, the waiter takes the lock and
+  continues. A row-lock wait that reaches `lock_wait_deadline_ms` (default
+  `500`) gives `CADB0502`.
+- A batched write into a range that another Serializable transaction locked
+  follows the same age rule. A younger writer that holds a lock or a staged
+  write fails at once with `CADB0502`. A writer that waits for the range lock
+  gives `CADB0504` at `lock_wait_deadline_ms`.
+- The server retries an autocommit write up to five attempts in total. Each
+  attempt has its own lock-wait budget.
+- `NOWAIT` and `SKIP LOCKED` never wait for a held row lock.
 - A key that is still replicating or settling is not a lock conflict. It waits up
   to `replication_wait_deadline_ms` (default `5000`), then fails with `CADB0504`.
   The message names the budget that ran out.
@@ -240,13 +289,80 @@ Ways to reduce conflicts:
 
 ## Schema pinning
 
-A transaction pins the schema version of each table it touches. At commit,
-CamusDB checks that each table still exists and that the pinned version is
-still compatible. A transaction that writes a table which gained an index or a
-constraint aborts and must be replayed. So does one whose table changed its row
-layout after the statement was planned, at the commit or at the next statement on
-that table. Both give `CADB0502`. CamusDB never commits a write that mixes two
-layouts.
+A transaction pins the schema versions of the tables and views it uses. If a
+DDL statement changes such a table before the transaction ends, the next
+statement or the commit gives `CADB0502`, and the transaction does not commit.
+A write transaction can also get `CADB0502` at commit when another transaction
+changed a view that it read. CamusDB never commits a write that mixes two
+layouts. Replay from `BEGIN`.
+
+In a cluster, a node needs a valid schema lease to serve a database:
+
+- A node that cannot renew its lease, or that is more than one schema version
+  behind, can give `CADB0503 SchemaCatchingUp` for reads and writes. Retry
+  after it catches up, or use another node.
+- A write transaction whose lease is no longer valid at commit gives
+  `CADB0502`. Replay it from `BEGIN`.
+
+## Schema changes in a transaction
+
+Transactional DDL is on by default (`transactional_ddl_enabled`, a runtime
+cluster setting). A supported schema statement in an explicit transaction
+commits and rolls back with the transaction. Later statements see the new
+schema at once.
+
+```sql
+BEGIN;
+CREATE TABLE order_statuses (code STRING PRIMARY KEY, label STRING);
+INSERT INTO order_statuses (code, label) VALUES ('pending', 'Pending');
+COMMIT;
+```
+
+- Supported: create, drop, and rename tables; `CREATE TABLE ... AS SELECT`
+  (its rows count toward the transaction limits); add or drop columns, indexes,
+  and constraints; rename columns and indexes; set or drop `NOT NULL`; storage
+  settings; regular views; drop or rename a materialized view; sequences;
+  functions, triggers, and extensions; object comments.
+- Refused inside a transaction with `CADB0538`: `TRUNCATE`,
+  `ALTER TABLE ... REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`,
+  `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and
+  `CREATE TABLE ... RELINK`. So is a drop of a materialized view that an
+  interrupted refresh left to clean up. Run these in autocommit.
+- `CREATE DATABASE`, `GRANT`, and `COMMENT ON DATABASE` commit separately.
+- One transaction can change the schema of one database only. A schema change
+  in a second database gives `CADB0538`.
+- On a table that existed before the transaction, run a change that scans its
+  rows, such as an index build or a column fill, first: before other schema
+  changes or writes on that table, and before locking reads of it, such as
+  `FOR UPDATE` or Serializable reads. Otherwise the statement gives
+  `CADB0538`. A nullable column with no default needs no fill. A table created
+  in the same transaction has no such order.
+- Add a foreign key to an existing table before you change the referenced
+  table's schema or rows. The referenced table must already exist.
+- New `CHECK`, `NOT NULL`, and foreign-key constraints apply to concurrent
+  writes as soon as enforcement begins, before the commit.
+- `nextval` and `setval` change a counter at once. A rollback keeps the change.
+
+Locks and commit:
+
+- The first schema change of a transaction takes the DDL lock of the database
+  until the transaction ends. Other schema changes in that database wait, also
+  in autocommit. Waiters get the lock in arrival order across the cluster.
+  After 30 seconds a waiter gives `CADB0504`. Writes do not wait for this lock.
+- With the setting on, autocommit schema statements share the DDL lock too.
+- After the commit, a concurrent write planned against the old schema can give
+  `CADB0502`. If another schema change commits while the transaction is open,
+  its `COMMIT` gives `CADB0502`.
+- On `CADB0509` at `COMMIT`, send `COMMIT` again on the same transaction. The
+  rows can be committed while the schema change waits for confirmation. Do not
+  run the work again.
+- An idle transaction that holds the DDL lock blocks every schema change of the
+  database. `SHOW TRANSACTIONS` shows it with `holds_ddl_lock = true`. See
+  `limits-and-batching.md`.
+
+Set `transactional_ddl_enabled` to `false` only if the application expects each
+schema statement in a transaction to commit on its own. Its changes then
+survive a later `ROLLBACK`.
 
 ## Where to set each option
 
@@ -278,6 +394,9 @@ serializable_optimistic_point_locks: false
 optimistic_intent_wait_ms: 100
 replication_wait_deadline_ms: 5000
 max_open_explicit_transactions: 10000
+transactional_ddl_enabled: true
+statement_timeout_ms: 0                      # 0 = no statement timeout
+transaction_read_reuse_enabled: true
 key_range_sharding: false                    # fixed when the cluster is created
 ```
 
@@ -286,14 +405,21 @@ key_range_sharding: false                    # fixed when the cluster is created
 - `range_lock_expires_ms` at `0` or below disables expiry. A positive value must
   be at least twice the Kahuna collection interval.
 - `lock_escalation_threshold`, `lock_wait_deadline_ms`,
-  `serializable_optimistic_point_locks`, and `optimistic_intent_wait_ms` are
-  runtime cluster settings. Change them with `SET CLUSTER SETTING`, with no
-  restart.
+  `serializable_optimistic_point_locks`, `optimistic_intent_wait_ms`,
+  `transactional_ddl_enabled`, and `statement_timeout_ms` are runtime cluster
+  settings. Change them with `SET CLUSTER SETTING`, with no restart.
+- `transaction_read_reuse_enabled` lets an optimistic Serializable `UPDATE` or
+  `DELETE` reuse an earlier read by key, when the transaction validates point
+  reads at commit. `false` makes the write read the row again.
+- `statement_timeout_ms` bounds one statement. See `limits-and-batching.md`.
 
 Docs:
 
 - https://camusdb.github.io/docs/serializable-transactions#read-committed-snapshots-and-limits
-- https://camusdb.github.io/docs/sql-transactions
+- https://camusdb.github.io/docs/serializable-transactions#row-lock-waits
+- https://camusdb.github.io/docs/sql-transactions#read-only-transactions
+- https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes
+- https://camusdb.github.io/docs/distributed-schema#transactions-and-schema-changes
 - https://camusdb.github.io/docs/transactions-locking-internals
 - https://camusdb.github.io/docs/sql-writes#joined-writes
 - https://camusdb.github.io/docs/settings-reference

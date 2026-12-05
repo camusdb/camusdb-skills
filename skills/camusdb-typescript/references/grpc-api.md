@@ -21,7 +21,7 @@ Source docs: https://camusdb.github.io/docs/grpc-api and https://camusdb.github.
 | `CamusAuth` | `Login` | unary | `LoginRequest { user, password }` returns `LoginReply { token, expires_at_unix_ms, expires_in_seconds }` |
 | `CamusAuth` | `Logout` | unary | Revokes the token in metadata |
 | `CamusSql` | `ExecuteQuery` | server stream | `SELECT`, `SHOW`; schema first, then rows |
-| `CamusSql` | `ExecuteNonQuery` | unary | `INSERT`, `UPDATE`, `DELETE`, account statements |
+| `CamusSql` | `ExecuteNonQuery` | unary | `INSERT`, `UPDATE`, `DELETE`, account statements; `returning_schema` and `returning_rows` for a write with `RETURNING` |
 | `CamusSql` | `ExecuteDdl` | unary | Schema statements |
 | `CamusSql` | `StartTransaction` | unary | Returns a `TxnHandle` |
 | `CamusSql` | `CommitTransaction`, `RollbackTransaction` | unary | Finalize by handle |
@@ -29,6 +29,9 @@ Source docs: https://camusdb.github.io/docs/grpc-api and https://camusdb.github.
 | `CamusSql` | `Ping` | unary | Liveness |
 | `CamusSql` | `GetNodeStats` | unary | Disk, CPU, and memory of the node that answers |
 | `CamusRows` | `InsertRow`, `Query`, `QueryById`, `UpdateRows`, `UpdateById`, `DeleteRows`, `DeleteById` | mixed | Typed row CRUD without SQL text |
+
+Through `ExecuteNonQuery`, a write with `RETURNING` puts the count in `affected_rows`, and the rows and their schema in
+`returning_rows` and `returning_schema`. Set `discard_returning_rows` when you need the count only.
 
 `DdlReply` and `NonQueryReply` carry `affected_rows` and `warning`. A `CREATE TABLE ... AS SELECT` or
 `INSERT ... SELECT` time-travel copy that reads no rows sets `warning`. An absent warning is the empty string, as proto3 requires.
@@ -39,6 +42,18 @@ Fields: `database`, `sql`, `parameters` (`map<string, Value>`), `txn_handle`, `i
 
 - Omit `txn_handle` for autocommit.
 - Enum values: `READ_COMMITTED` / `SERIALIZABLE`, `READ_WRITE` / `READ_ONLY`, `PESSIMISTIC` / `OPTIMISTIC`, priority `BACKGROUND` to `CRITICAL`.
+- `TRANSACTION_PRIORITY_UNSPECIFIED` means the server default, not background.
+- A request that continues a `txn_handle` ignores these fields. A transaction's properties are fixed at start.
+
+### Commit timestamp
+
+- `CommitReply` has the transaction's HLC commit timestamp in the `commit_timestamp_*` fields. Compare two values by `l`, then `c`, then `n`.
+- The fields are all zero when the transaction wrote nothing.
+- A batched `COMMIT` or `COMMIT_IF_OK` reply has the same fields. Autocommit replies do not.
+- A retry of the commit after `CADB0509` returns the same value.
+- Two transactions that write the same row are in commit-timestamp order. With the default pessimistic locking,
+  a commit that read another's write can still get a lower timestamp. Order is certain only with optimistic locking or read validation.
+- The causal token is a later reading of the server clock. It does not give the position of the commit.
 
 ### Causal tokens
 
@@ -114,7 +129,11 @@ A write with `RETURNING` is buffered on the server, so `CADB0556` applies to it.
 - A `START` request carries `database`, `isolation_level`, `transaction_mode`, `locking`, and the causal token.
 - A transaction started inside a stream rolls back when the stream ends without a commit.
 - A failed statement rolls its transaction back at once. Later use of the handle fails with `CADB0400` ("Unknown transaction").
-- Frames: send `kind = FRAME` only after the `camusdb-batch-frames` response header appears. Max 256 items and 1 MiB per frame.
+- Frames: send `kind = FRAME` only after the `camusdb-batch-frames` response header appears. Max 256 items and 1 MiB of item payload per frame.
+- Items after the 256th are not executed. Each gets `CADB0504` by `request_id`, and you can send it again.
+- `txn_start_ref` must point back to a `START` in the same frame. It cannot be used with `request.txn_handle`, on `START` items, or on prepared-statement items.
+  A violation returns `CADB0400`, and the item is not executed. If the referenced `START` fails, each item that names it gets the same error.
+- `COMMIT_IF_OK` commits only if no earlier operation of that transaction on the stream failed. Otherwise it rolls back and returns the first failure.
 
 ## Prepared statements on gRPC
 
@@ -142,8 +161,12 @@ CLOSE (statement_id)     -> CloseReply
 - Unary and server-stream calls return a gRPC status. Trailers carry `camus-error-code` and `camus-error-message`.
 - Batch operations return `BatchError` inside the stream.
 - Auth: `UNAUTHENTICATED` for a bad or expired token, `PERMISSION_DENIED` for a missing privilege, `RESOURCE_EXHAUSTED` for login rate limits.
-- Bad client input, including SQL syntax errors, maps to `INVALID_ARGUMENT`.
+- Bad client input, including SQL syntax errors and `CADB0413` (`StatementTooDeeplyNested`), maps to `INVALID_ARGUMENT`. So does `CADB0564` (too many tables in one statement).
 - Foreign-key violations map to `FAILED_PRECONDITION`. Invalid foreign-key definitions map to `INVALID_ARGUMENT`.
+- A missing object, such as a table or an index, maps to `NOT_FOUND`. A duplicate key maps to `ALREADY_EXISTS`.
+- `CADB0849` (write in a read-only transaction) and `CADB0850` (snapshot before a branch's fork) map to `FAILED_PRECONDITION`.
+- `CADB0562` (statement timeout), `CADB0561` (table function row limit), and `CADB0563` (view complexity limit) map to `RESOURCE_EXHAUSTED`.
+- An error with no specific mapping returns `INTERNAL`.
 - A value outside its type's range maps to `OUT_OF_RANGE` (`CADB0417`, `CADB0420`, `CADB0421`).
 - `ABORTED` also covers `CADB0555`, which is not retried. Branch on `camus-error-code`, not on the status.
 - `RESOURCE_EXHAUSTED` also covers `CADB0556` and `CADB0558`.

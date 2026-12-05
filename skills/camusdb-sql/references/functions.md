@@ -239,9 +239,9 @@ or an offset. A local timestamp string without an offset is rejected.
 | `date_add(value, amount, unit)` | `DATETIME` | Add an `INT64` amount. A `DATE` becomes a `DATETIME`. |
 | `date_add(value, interval)`, `date_sub(value, interval)` | `DATETIME` | Add or subtract an `INTERVAL`, with calendar months. |
 | `date_diff(start, end, unit)` | `INT64` | Whole units from `start` to `end`, truncated toward zero. |
-| `date_part(unit, value)` | `INT64` | UTC component, or a field of an interval. |
-| `EXTRACT(unit FROM value)` | `INT64` | SQL-standard form of `date_part`. The unit may be a bare word. |
-| `date_trunc(unit, value)` | `DATETIME` | Start of the unit, UTC. |
+| `date_part(unit, value [, zone])` | `INT64` | Component in UTC or in `zone`, or a field of an interval. |
+| `EXTRACT(unit FROM value)` | `INT64` | SQL-standard form of `date_part`, in UTC. The unit may be a bare word. |
+| `date_trunc(unit, value [, zone])` | `DATETIME` | The UTC instant that starts the unit in UTC or in `zone`. |
 | `unix_timestamp([value])` | `INT64` | Unix seconds. With no argument, of the start of the transaction. |
 | `unix_timestamp_ms([value])` | `INT64` | Unix milliseconds, rounded down. With no argument, of the start of the transaction. |
 | `from_unixtime(seconds)` | `DATETIME` | Datetime from Unix seconds. A fraction rounds to the microsecond. |
@@ -274,9 +274,34 @@ SELECT EXTRACT(week FROM created), dayofweek(created) FROM events;
 SELECT make_date(2024, 2, 29), last_day('2024-02-10');
 ```
 
+### Time zones
+
+`date_trunc`, `date_part`, and `to_char` take an optional last argument: an IANA
+zone name or alias such as `'America/New_York'` or `'US/Eastern'`, in any case.
+Without it they use UTC. Use it to group by a local business day.
+
+```sql
+SELECT date_trunc('day', created, 'America/Bogota') AS local_day, COUNT(*) AS n
+FROM orders GROUP BY date_trunc('day', created, 'America/Bogota');
+SELECT to_char('2026-11-01T06:30:00Z', 'YYYY-MM-DD HH24:MI TZ OF', 'America/New_York');
+-- 2026-11-01 01:30 EST -05
+```
+
+- An unknown name and a numeric offset such as `'+05:30'` fail with `CADB0400`. A
+  `NULL` zone gives `NULL`.
+- `date_trunc` returns the UTC instant that begins the local unit. In a
+  spring-forward gap, a unit whose start was skipped begins at the change. In a
+  fall-back overlap, a day or longer unit starts at the first occurrence.
+- `date_part` reads the local time. `epoch` does not depend on the zone. A `DATE`
+  is midnight UTC before the conversion. An interval takes the two-argument form.
+- An expression index cannot use the three-argument forms. Zone rules ship with
+  the server and can change between releases.
+- `AT TIME ZONE`, `CONVERT_TZ`, and `SET TIME ZONE` are not documented. Use the zone
+  argument.
+
 ### Date units
 
-Every unit reads the UTC value. Plurals such as `days` work. The unit is a string,
+Every unit reads the UTC value, unless you pass a zone. Plurals such as `days` work. The unit is a string,
 or a bare word in `EXTRACT`. A unit with no meaning in a function fails.
 
 | Unit | `date_part` / `EXTRACT` | `date_trunc` | `date_add` / `date_diff` |
@@ -415,13 +440,13 @@ SELECT date_bin(INTERVAL '15 minutes',
 
 | Function | Returns | Pattern language |
 | --- | --- | --- |
-| `to_char(temporal, pattern)` | `STRING` | PostgreSQL |
+| `to_char(temporal, pattern [, zone])` | `STRING` | PostgreSQL |
 | `to_timestamp(text, pattern)` | `DATETIME` | PostgreSQL |
 | `to_date(text, pattern)` | `DATE` | PostgreSQL |
 | `date_format(temporal, pattern)` | `STRING` | MySQL |
 | `str_to_date(text, pattern)` | `DATETIME` (always) | MySQL |
 
-Rules: all values are UTC. Names are English only. The functions are
+Rules: values are UTC, unless you pass a zone to `to_char`. Names are English only. The functions are
 deterministic, so `CHECK`, `DEFAULT`, and view bodies can use them. Years run
 1–9999. Fractions have six digits. A parse is strict: the whole text must
 match, the pattern needs a year, and redundant fields (day name, quarter, week)
@@ -447,7 +472,7 @@ PostgreSQL tokens (case-sensitive):
 | `MI`, `SS` | Minute; second. |
 | `MS`, `US` | Milliseconds; microseconds. |
 | `AM`, `PM`, `am`, `pm` | Meridian. Needs a 12-hour field in a parse. |
-| `TZ`, `tz`, `OF` | `UTC`, `utc`, `+00`. |
+| `TZ`, `tz` / `OF` | Zone abbreviation (`UTC` by default, `EST` with a zone) / offset (`+00` by default, `-05` or `+05:30` with a zone). `FMOF` drops the hour padding. A parse reads only `UTC` and `+00`. |
 | `FM` prefix | No padding for the next field. |
 | `"text"` | Literal text. Quote letters, as in `'YYYY-MM-DD"T"HH24:MI:SS'`. |
 
@@ -500,7 +525,17 @@ SELECT * FROM events WHERE day = CAST(str_to_date('June 17, 2024', '%M %e, %Y') 
 `float`/`float64`/`double`/`double precision`, `float32`/`real`,
 `bool`/`boolean`, `oid`/`id`/`object_id`, `uuid`/`guid`, `date`,
 `datetime`/`timestamp`, `bytes`/`blob`, `jsonb`/`json`, and `interval` (from text
-only; see "Intervals"). `x::type` accepts the same names.
+only; see "Intervals"). `x::type` accepts the same names. PostgreSQL names such as
+`float8` and `timestamptz` fail with `CADB0400`.
+
+A cast to a sized type cuts the value, as PostgreSQL `VARCHAR(N)` does.
+`CAST(x AS STRING(N))`, `VARCHAR(N)`, `CHAR(N)`, and `TEXT(N)` keep the first `N`
+code points: `'x🙂yz'::STRING(2)` is `x🙂`. `BYTES(N)` and `BLOB(N)` keep the first
+`N` bytes. A shorter value and `NULL` do not change. The length must be a positive
+integer, or the statement fails with `CADB0400` before any row is read. Only an
+explicit cast cuts: a too-long write to a `STRING(N)` column still fails with
+`CADB0302`. A view or `CHECK` created by an older build may have lost the length;
+create it again.
 
 ### Cast to INT64
 
@@ -524,11 +559,19 @@ fraction rounds half away from zero: `2.5` gives `3`, and `-2.5` gives `-3`.
 | `nvl(v, fallback)` | Alias of `ifnull`. |
 | `nullif(v, other)` | `NULL` when `v = other` is true, else `v`. The result has the type of `v`. |
 | `if(cond, a, b)` | `a` when `cond` is `TRUE`; `b` when it is `FALSE` or `NULL`. |
+| `greatest(v, ...)`, `least(v, ...)` | Largest or smallest argument that is not `NULL`. `NULL` only when all are `NULL`. |
 
 ```sql
 SELECT id, total / NULLIF(cnt, 0) AS ratio FROM counts;
 SELECT IF(quantity > 0, 'in stock', 'sold out') AS availability FROM inventory;
 ```
+
+`GREATEST` and `LEAST` follow PostgreSQL: they skip `NULL` arguments. MySQL returns
+`NULL` for any `NULL` argument. They evaluate every argument, and compare in SQL
+sort order: `NaN` is above infinity, and strings compare case-sensitively, so
+`GREATEST('a', 'B')` is `'a'`. `GREATEST(3, 2.5)` is the `FLOAT64` `3.0`. Use them
+for a bound in one row: `GREATEST(0, stock - @sold)`. Use `MAX` and `MIN` across
+rows.
 
 `IF` is the same as `CASE WHEN cond THEN a ELSE b END`. It evaluates only the selected
 result. A non-boolean condition fails. `NULLIF` evaluates both arguments and follows
@@ -556,8 +599,12 @@ SELECT COALESCE(1, nextval('s'));        -- does not advance s
 
 ### Result types
 
-`CASE`, `COALESCE`, `IFNULL`, `NVL`, and `IF` return one type. Every value converts
-to it. A bad pair fails with `CADB0400`, also in a branch that never runs.
+`CASE`, `COALESCE`, `IFNULL`, `NVL`, `IF`, `GREATEST`, and `LEAST` return one type,
+and the elements of `ARRAY[...]` take one type. Every value converts to it. A bad
+pair fails with `CADB0400`, also in a branch that never runs. The type comes from
+the declared types, also in a write and a stored `CHECK`: with an
+`INT64` `i` and a `FLOAT64` `f`, `COALESCE(i, f)` is `FLOAT64` in every row, also
+when `f` is `NULL`.
 
 | Inputs | Result type |
 | --- | --- |
@@ -569,8 +616,10 @@ to it. A bad pair fails with `CADB0400`, also in a branch that never runs.
 | Two arrays | An array, when the element types agree or one is `ARRAY[]`. |
 | Any other pair | `CADB0400`. |
 
-- `COALESCE(1, 'a')` and `CASE WHEN c THEN 1 ELSE '2' END` fail. A quoted literal does
-  not become a number. Write `CAST('2' AS INT64)`.
+- `COALESCE(1, 'a')`, `CASE WHEN c THEN 1 ELSE '2' END`, and `ARRAY[1, '2']` fail. A
+  quoted literal does not become a number. Write `CAST('2' AS INT64)`.
+- `ARRAY[1, 2.5]` is `ARRAY(FLOAT64)`, and `ARRAY[1, NUMERIC '2.5']` holds `NUMERIC`.
+  `ARRAY[DATE '2026-11-23', '2026-11-24']` is `ARRAY(DATE)`.
 - `COALESCE(date_col, '2026-01-01')` is a `DATE`. Only a literal converts: a `STRING`
   column with a `DATE` column fails.
 - A built-in call with known argument types, or an extension function with a declared
@@ -619,7 +668,9 @@ usually gives `NULL`, not an error.
 | `regexp_split_to_array(text, pattern [, flags])` | `ARRAY<STRING>` | Split at each match. |
 
 Flags: `i`, `c`, `m`, `n`, `s`, `x`, `g`. Unknown flags fail. The engine is
-.NET; use `\p{L}`, not `[[:alpha:]]`. `regexp_matches` and
+.NET; use `\p{L}`, not `[[:alpha:]]`. A POSIX class gives no error, but it matches
+other text. The operators `~`, `~*`, `!~`, and `!~*` need two strings: a number
+fails with `CADB0407`. `regexp_matches` and
 `regexp_split_to_table` are not supported.
 
 A start argument and a returned position count Unicode code points from 1. The match
@@ -684,7 +735,21 @@ Hash a number with a cast first: `md5(x::text)`. These are not password hashes.
 | `lastval()` | Last value this transaction drew from any sequence. |
 | `setval('s', n [, is_called])` | Move the counter. Only as the whole projection of a `SELECT` without `FROM`. |
 
-A sequence call in a nested `SELECT` without `FROM` fails with `CADB0547`.
+- The sequence name in `setval` must be a string literal. `n` and `is_called` can
+  be expressions, parameters, or subqueries. A subquery sees the rows of its own
+  transaction:
+
+```sql
+SELECT setval('order_no', (SELECT MAX(no) FROM orders));
+```
+
+- A `NULL` value or `is_called` makes `setval` return an `INT64` `NULL`. The
+  counter, `currval`, and `lastval` do not change. So the statement above is safe
+  on an empty table.
+- A sequence call inside a `setval` argument, such as `setval('s', nextval('t'))`,
+  fails with `CADB0547`. Read that value first and bind it as a parameter.
+- A sequence call in a nested `SELECT` without `FROM` fails with `CADB0547`.
+- `nextval` and `setval` fail with `CADB0849` in a declared read-only transaction.
 `COALESCE(1, nextval('s'))` does not advance `s`. See "Null handling" above.
 
 See the `camusdb-schema-design` skill for sequences and identity columns.

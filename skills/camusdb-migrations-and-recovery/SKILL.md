@@ -1,15 +1,15 @@
 ---
 name: camusdb-migrations-and-recovery
-description: Plans and runs safe CamusDB schema changes and recovers lost data. Covers online DDL (ALTER TABLE, CREATE INDEX, DROP INDEX, DeleteOnly/WriteOnly/Public states, backfill), migration rehearsal on a branch (CREATE DATABASE ... BRANCH FROM, SHOW BRANCHES, SHOW ANCESTORS), batched backfills and UPDATE ... FROM under the 20,000-mutation limit, AS OF SYSTEM TIME recovery, SHOW ORPHAN TABLES, SHOW ORPHAN DATABASES and RELINK TO, TRUNCATE recovery, physical backups and PITR (/v1/backups, /v1/restore, camus-cli backup, pitr_bootstrap_from), camus-dump, logical dump and reimport across storage revisions, Solarium and key_range_sharding, and WAL crash recovery. Use when writing or applying a migration, after an accidental DROP, DELETE, UPDATE or TRUNCATE, when setting up backups or retention, before a server upgrade, or when you see CADB0506, CADB0530, CADB0534, CADB0537, CADB0539, CADB0510, CADB0503, CADB0600, CADB0847 SnapshotTooOld, CADB0837 StorageCorrupted or a CADB07xx backup error.
+description: Plans and runs safe CamusDB schema changes and recovers lost data. Covers online DDL (ALTER TABLE, CREATE INDEX, DROP INDEX, staged states, backfill), transactional DDL (BEGIN ... COMMIT migrations, transactional_ddl_enabled), rehearsal on a branch (CREATE DATABASE ... BRANCH FROM, SHOW BRANCHES, SHOW ANCESTORS), batched backfills and UPDATE ... FROM under the mutation limit, AS OF SYSTEM TIME recovery, SHOW ORPHAN TABLES, SHOW ORPHAN DATABASES and RELINK TO, TRUNCATE recovery, physical backups and PITR (/v1/backups, /v1/restore, camus-cli backup, pitr_bootstrap_from), camus-dump and reimport across storage revisions, Solarium, key_range_sharding, and WAL recovery. Use when writing or applying a migration, after an accidental DROP, DELETE, UPDATE or TRUNCATE, when setting up backups, before a server upgrade, or on CADB0502, CADB0503, CADB0506, CADB0509, CADB0510, CADB0530, CADB0534, CADB0537, CADB0538, CADB0539, CADB0600, CADB0847, CADB0850, CADB0837 or a CADB07xx backup error.
 ---
 
 # CamusDB migrations and recovery
 
 This skill helps you change a CamusDB schema without surprises, and get data
-back after a mistake. CamusDB runs DDL online through a replicated schema log.
-It keeps dropped objects as recoverable orphans, keeps MVCC history for
-time-travel reads, and offers physical backups with point-in-time restore.
-Each tool has a different window and a different cost. Pick the right one first.
+back after a mistake. CamusDB runs DDL online, also inside a transaction. It
+keeps dropped objects as recoverable orphans, keeps MVCC history for
+time-travel reads, and offers physical backups with point-in-time restore. Each
+tool has a different window and a different cost. Pick the right one first.
 
 Public docs: https://camusdb.github.io/docs/intro
 
@@ -33,7 +33,7 @@ Public docs: https://camusdb.github.io/docs/intro
 | --- | --- | --- |
 | Rows changed or deleted by mistake | `AS OF SYSTEM TIME` + CTAS, then `INSERT ... SELECT` or `UPDATE ... FROM` | MVCC history, about 1 hour by default |
 | `DROP TABLE` or `DROP DATABASE` (root database) | `SHOW ORPHAN ...` + `RELINK TO` | `orphan_retention_ms`, 7 days by default |
-| `TRUNCATE TABLE` | `SHOW ORPHAN TABLES` (`retired contents`) + `RELINK TO` | `orphan_retention_ms` |
+| `TRUNCATE TABLE` | `SHOW ORPHAN TABLES` (`retired contents`, id ends in `~retired`) + `RELINK TO` | `orphan_retention_ms` |
 | Node or cluster data loss, or a point before the MVCC window | Physical backup + offline restore | The chain's recoverable range |
 | Move data to another machine, storage revision, storage engine, or routing mode | `camus-dump` + `camus-cli -f` | Not a recovery tool for large data |
 | Add a node to a running cluster without a full snapshot | Restored backup + `pitr_bootstrap_from` | The chain's range, inside the leader's retention |
@@ -43,8 +43,7 @@ Not recoverable by any in-engine tool: a dropped column, a dropped branch, a
 table dropped inside a branch, a `FORCE` drop, and a reclaimed orphan. Only a
 physical backup or a dump can bring those back.
 
-Read [references/recovery-playbook.md](references/recovery-playbook.md) for the
-step-by-step recovery recipes and the retention settings.
+Recovery recipes and retention: [references/recovery-playbook.md](references/recovery-playbook.md).
 
 ## Workflow: a safe migration
 
@@ -58,24 +57,26 @@ Follow this checklist for any schema change on a database with data.
    SHOW BRANCHES FROM prod;
    ```
 2. **Check the preconditions for a branch.** The source must have no schema
-   change in flight. It must have no foreign key still being added. Otherwise
-   branch creation fails with `CADB0400`. A branch create on the node that runs
-   a staged change waits for that change first.
+   change in flight and no foreign key still being added. Otherwise branch
+   creation fails with `CADB0400`.
 3. **Create a rehearsal branch.** It copies no rows. It reads the source
    snapshot and writes into its own overlay.
    ```sql
    CREATE DATABASE prod_migration_test BRANCH FROM prod;
    USE prod_migration_test;
    ```
-   `USE` is a `camus-cli` command, not server SQL. Other clients select the
-   database in the connection string.
+   `USE` is a `camus-cli` command. Other clients name the database in the
+   connection string. With authentication on, a branch starts with no
+   database or table grants.
 4. **Run the migration script on the branch.** Use the same file you will run
    on the real database.
    ```bash
    camus-cli prod_migration_test -f migration.sql
    ```
    `-f` stops at the first failing statement and exits with status `1`.
-   Earlier statements stay applied. Each DDL statement commits on its own.
+   Without `BEGIN`, each statement commits on its own, and earlier statements
+   stay applied. To make the script all or nothing, wrap it in
+   `BEGIN; ... COMMIT;`. See [Transactional DDL](#transactional-ddl).
 5. **Verify on the branch.** Check the new schema, row counts, constraints, and
    key query plans.
    ```sql
@@ -83,15 +84,14 @@ Follow this checklist for any schema change on a database with data.
    SHOW INDEXES FROM orders;
    EXPLAIN (ANALYZE) SELECT id, status FROM orders WHERE status = "paid";
    ```
-6. **If the run fails,** drop the branch and create a fresh one. Fix the script
-   and repeat from step 3. Do not patch a half-migrated branch.
+6. **If the run fails,** fix the script, drop the branch, and repeat from
+   step 3. Do not patch a half-migrated branch.
 7. **Drop the branch** once it passed. Ask the user first. Drop descendants
-   before parents (`SHOW BRANCHES FROM prod_migration_test`).
+   before parents (`SHOW BRANCHES FROM prod_migration_test`), or the drop fails
+   with `CADB0508`. A live branch pins source history and disk space.
    ```sql
    DROP DATABASE prod_migration_test;
    ```
-   A live branch holds the source's history from reclamation. Do not leave
-   rehearsal branches around.
 8. **Prepare a rollback anchor on the real database.** Note the UTC time. For a
    large or destructive change, also confirm a recent physical backup exists
    (`backup list` in `camus-cli`).
@@ -104,38 +104,30 @@ Branch details: [references/branching.md](references/branching.md).
 ## Key rules for online DDL
 
 CamusDB stages a new column or index through `DeleteOnly`, `WriteOnly`, then
-`Public`. It backfills existing rows before the element becomes `Public`. The
-backfill is checkpointed and resumes after a restart or a leader change. In a
-cluster, every DDL statement goes through the schema leader and waits for live
-nodes that hold the database open before the next stage.
-
-A batch that loses a row lock to a writer is retried without limit. The batch
-halves on each loss. A table under sustained writes is still indexed or filled,
-only more slowly. The caller of the statement waits for the whole backfill.
+`Public`, and backfills existing rows before `Public`. The backfill is
+checkpointed and resumes after a restart or a schema leader change. A batch
+that loses a row lock to a writer is retried without limit, so a busy table is
+still indexed, only more slowly.
 
 Common `ALTER TABLE` and index forms (the full catalog is in the reference):
 
 ```sql
 ALTER TABLE robots ADD COLUMN model STRING NULL;
 ALTER TABLE robots DROP COLUMN model;
-ALTER TABLE robots RENAME TO machines;
 ALTER TABLE machines RENAME COLUMN name TO display_name;
 ALTER TABLE robots ADD INDEX robots_kind_idx (kind) INCLUDE (name, year);
-ALTER TABLE robots DROP INDEX robots_kind_idx;
+CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)));
 DROP INDEX IF EXISTS robots.robots_kind_idx;
-ALTER TABLE robots RENAME INDEX robots_name_idx TO robots_display_name_idx;
 ALTER TABLE products ADD CONSTRAINT positive_price CHECK (price > 0);
 ALTER TABLE weather ADD CONSTRAINT weather_city_fk FOREIGN KEY (city) REFERENCES cities (name);
 ALTER TABLE employees ALTER COLUMN name SET NOT NULL;
-ALTER TABLE docs REWRITE STORAGE;
-ALTER TABLE sessions SET (ttl_expiration_expression = 'expires_at', ttl_job_cron = '@hourly');
 ```
 
 Rules the agent must respect:
 
 - **Renames are metadata only.** Renaming a table, column, or index moves no
-  data. Foreign keys follow the rename. A trigger that names a column blocks
-  its rename and its drop with `CADB0530`. Drop or rewrite the trigger first.
+  data. Foreign keys and `CHECK` constraints follow the rename. A trigger that
+  names a column blocks its rename and its drop with `CADB0530`.
 - **A NOT NULL column on a non-empty table needs a default.** Without one, the
   statement fails with `CADB0301`. Otherwise, add it nullable, backfill in
   batches, then run `ALTER COLUMN ... SET NOT NULL`.
@@ -144,34 +136,62 @@ Rules the agent must respect:
 - **Validation scans run before commit.** `ADD CONSTRAINT ... CHECK`,
   `ADD CONSTRAINT ... FOREIGN KEY`, and `SET NOT NULL` fail if an existing row
   violates the rule. Run a query for violators first.
-- **Dependent objects block drops.** Dropping a referenced table, column, or
-  backing index fails with `CADB0530 DependentObjectsExist`. You cannot drop a
-  column that an index uses (key or `INCLUDE`). Drop the index or constraint
-  first.
-- **No type change in place.** The docs show no `ALTER COLUMN ... TYPE`. To
-  change a type, add a new column, backfill it, switch readers, then drop the
-  old column.
-- **To change an index's `INCLUDE` list,** drop the index and create it again.
+- **Dependent objects block drops** with `CADB0530 DependentObjectsExist`: a
+  view, a foreign key, or a `CHECK` constraint that uses the target. You also
+  cannot drop a column that an index uses (key, `INCLUDE`, or expression). Drop
+  the index or constraint first.
+- **No type change in place.** Add a new column, backfill it, switch readers,
+  then drop the old column. Drop and recreate an index to change `INCLUDE`.
 - **A dropped column is gone for good.** Time travel reads through the current
   schema, so it cannot project a dropped column. Copy the column out first.
-- **A transaction pins its schema.** A concurrent DDL can make a later statement
-  or the commit fail with the retryable `CADB0502`. Retry it from `BEGIN`.
-- **DDL on another table does not wait.** A staged change holds only its own
-  table during a backfill. DDL on that table waits. `DROP DATABASE` and a branch
-  create wait for every staged change.
-- **A failed `ADD COLUMN` or `ADD CONSTRAINT` leaves nothing behind.** You can run
-  the same statement again.
-- **Check the schema before you rerun after a handover.** If the schema leader
-  moves, the statement answers from what the new leader did. If that is still
-  running after ten minutes, the statement fails and the change finishes in the
-  background.
-- **`CADB0099` on DDL is not safe to replay.** The entry may still commit. Read
-  the schema first. `CADB0504` means nothing was committed, so rerun it.
-- **`TRUNCATE` cannot run inside `BEGIN ... COMMIT`** (`CADB0538`).
+- **A transaction pins the schema** of the tables and views it uses. A
+  concurrent schema change can make a later statement or the commit fail with
+  the retryable `CADB0502`. Retry it from `BEGIN`.
+- **DDL on another table does not wait.** A backfill or validation holds only
+  its own table, in standalone and cluster mode. DDL on that table waits.
+  Let staged changes on a source finish before you branch it.
+- **Drops purge in the background.** An autocommit `DROP INDEX` is staged, and
+  its entries are deleted after it returns. The name is free at once.
+  `DROP TABLE ... FORCE` and a table drop in a branch also purge later.
+- **A failed `ADD COLUMN` or `ADD CONSTRAINT` leaves nothing.** Rerun it.
+- **Read the schema before you rerun a failed DDL.** After a schema leader
+  handover, the statement answers from what the new leader did. A `CADB0099`
+  change can still commit. `CADB0504` means nothing was committed.
 - **Quiesce writers before adding a foreign key.** A long transaction that
   wrote an orphan row before the constraint existed can still commit it.
 
-Full DDL rules, states, limits, and error codes: [references/online-ddl.md](references/online-ddl.md).
+### Transactional DDL
+
+`transactional_ddl_enabled` is on by default (check it with
+`SHOW VARIABLES LIKE 'transactional_ddl_enabled';`). Inside `BEGIN ... COMMIT`,
+schema changes and row writes commit together, and `ROLLBACK` discards both.
+Later statements in the transaction see the new schema.
+
+```sql
+BEGIN;
+CREATE TABLE order_statuses (code STRING PRIMARY KEY, label STRING);
+INSERT INTO order_statuses (code, label) VALUES ('pending', 'Pending');
+ALTER TABLE orders ADD COLUMN status_code STRING NULL;
+COMMIT;
+```
+
+- Run `TRUNCATE`, `REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`,
+  `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and
+  `CREATE TABLE ... RELINK` in autocommit. In a transaction they fail with
+  `CADB0538`, and so does DDL in a second database. `CREATE DATABASE` and
+  `GRANT` always commit on their own.
+- On a table that existed before `BEGIN`, run `CREATE INDEX`, a column fill,
+  and constraint checks before any other change or write to that table.
+  Otherwise the statement fails with `CADB0538`.
+- The transaction obeys the mutation limit (CTAS rows included) and the
+  one-hour lifetime. Keep large data moves out of it.
+- The first schema change holds the database's DDL lock until the transaction
+  ends. Other DDL waits in arrival order and fails with `CADB0504` after
+  30 seconds. Keep these transactions short.
+- If `COMMIT` returns `CADB0509`, send `COMMIT` again on the same transaction.
+  Do not run the work again.
+
+Full rules and error codes: [references/online-ddl.md](references/online-ddl.md).
 
 ## Key rules for data backfills
 
@@ -206,41 +226,34 @@ writes. They also obey the limit. For a large copy, run CTAS `WITH NO DATA`,
 then `INSERT ... SELECT` in `WHERE` or `LIMIT` slices. The source can be a
 plain view.
 
-A copy out of a busy table depends on the isolation level and locking mode:
+A copy can lock its source range until commit, or fail to commit under
+optimistic locking. A source with `AS OF SYSTEM TIME` takes no lock. Read
+[copy locks](references/online-ddl.md#copy-locks) before a bulk copy.
 
-- Serializable holds an exclusive range lock on the scanned range until commit.
-  Under key-range sharding, this lock applies at every isolation level.
-- Read Committed with pessimistic locking takes no lock.
-- Optimistic locking makes every visited row a commit dependency. A bulk copy
-  from a table under sustained writes then does not commit (`CADB0502`).
-
-A source with `AS OF SYSTEM TIME` takes no lock and no dependency. Otherwise run
-the copy pessimistically, or copy small slices.
-
-Raise the cap only with the user's consent, and only temporarily:
-
-```sql
-SET CLUSTER SETTING max_mutations_per_transaction = 40000;
-RESET CLUSTER SETTING max_mutations_per_transaction;
-```
+Raise the cap only with the user's consent, and only temporarily
+(`SET CLUSTER SETTING max_mutations_per_transaction = 40000;`, then
+`RESET CLUSTER SETTING max_mutations_per_transaction;`).
 
 ## Key rules for recovery
 
 - **Time travel is read-only and autocommit only.** It fails inside an
   explicit transaction with `CADB0409`. Feed it into `INSERT ... SELECT` or
-  CTAS to write the old data into the present.
+  CTAS to write the old data into the present. Write the clause once, on the
+  outer query. In a subquery or a CTE it fails with `CADB0409`.
 - **Use an absolute timestamp for multi-statement recovery.** A relative
   offset such as `'-2h'` moves with each statement.
 - **History past retention fails with `CADB0847 SnapshotTooOld`.** A retry at
   the same timestamp fails again. A copy that reads no rows returns a warning.
 - **After a `TRUNCATE`,** time travel before the cut fails with `CADB0537`.
   Use `SHOW ORPHAN TABLES` and `RELINK TO` instead.
+- **In a branch,** a snapshot before the fork fails with `CADB0850`. Query the
+  source database that `SHOW ANCESTORS FROM <branch>` lists.
 - **Put changed values back from a side table.** `AS OF SYSTEM TIME` does not
   work directly with `UPDATE`. Copy the old rows with CTAS, then run
   `UPDATE ... FROM` the copy.
-- **`RELINK TO` always creates a new name.** The orphan id is an opaque string.
-  Recovered tables come back without foreign keys. Add them again with
-  `ALTER TABLE ... ADD CONSTRAINT`.
+- **`RELINK TO` always creates a new name.** Copy the orphan id exactly. Run it
+  in autocommit. Recovered tables come back without foreign keys. Add them
+  again with `ALTER TABLE ... ADD CONSTRAINT`.
 
 ```sql
 SHOW ORPHAN DATABASES;
@@ -249,85 +262,71 @@ CREATE DATABASE sales_recovered RELINK TO '7';
 USE sales;
 SHOW ORPHAN TABLES;
 CREATE TABLE orders_recovered RELINK TO 'A0';
+CREATE TABLE orders_before_truncate RELINK TO '1~retired';
 ```
 
 ## Backups, dumps, and WAL
 
-- **Physical backups** cover a whole node. They are off until you set
-  `kahuna.backup_dir`. The API is HTTP only (`/v1/backups/*`, `/v1/restore`) on
-  the server's HTTP port (`http_port`, default `5095`). `camus-cli` wraps every
-  operation except restore as `backup ...`. A restore is offline into a fresh
-  directory, followed by a restart against it. See
-  [references/backup-and-restore.md](references/backup-and-restore.md).
+- **Physical backups** cover a whole node, and are off until you set
+  `kahuna.backup_dir`. Use the HTTP API (`/v1/backups/*`, `/v1/restore`, port
+  `5095`) or `camus-cli backup ...` (no restore). A restore is offline into a
+  fresh directory. See [references/backup-and-restore.md](references/backup-and-restore.md).
 - **Add a node to a running cluster from a backup** with a seeded join
   (`pitr_bootstrap_from`). A restored data root started alone loses its data to
   the leader's snapshot.
-- **`camus-dump`** writes replayable SQL. Use it for small databases, single
-  tables, moving data between machines, and crossing storage revisions. Do not
-  use it for disaster recovery of large data. See
+- **`camus-dump`** writes replayable SQL with tables, sequences, functions, and
+  triggers, but no views. Use it for small databases, single tables, moving
+  data between machines, and crossing storage revisions. Do not use it for
+  disaster recovery of large data. See
   [references/dump-and-reimport.md](references/dump-and-reimport.md).
 - **WAL recovery is automatic.** At startup, each partition replays its
-  committed Raft log before it serves work. Uncommitted entries are dropped.
-  Never delete or edit the `kv` or `wal` directories under `data_dir`. Replay
-  assumes intact data: it does not repair damaged files.
+  committed Raft log before the databases open. Uncommitted entries are not
+  applied. Never delete or edit the `kv` or `wal` directories under `data_dir`.
+  Replay assumes intact data: it does not repair damaged files.
 - **Detected storage damage** (`CADB0837 StorageCorrupted`) stops the store.
   It is not retryable and is never an empty result. `GET /v1/cluster/health`
-  then returns HTTP 503. A replica that lost acknowledged log entries is
-  quarantined by default (`kahuna.raft_lost_acknowledged_entries_policy`). See
-  Recipe 6 in [references/recovery-playbook.md](references/recovery-playbook.md).
+  then returns HTTP 503. See Recipe 6 in
+  [references/recovery-playbook.md](references/recovery-playbook.md).
 
 ## Upgrade a server
 
-An upgrade can change how stored objects behave. New `INT` and `SMALLINT`
-columns enforce their range, but old ones do not. Stored `LIKE` patterns take
-the new escape rules. Stored views and `CHECK`s keep their old operator
-grouping. `USING` and `LATERAL` are now reserved words. Rehearse the upgrade
-on a branch, inspect `SHOW CREATE TABLE` and `SHOW CREATE VIEW`, and keep all
-nodes on one version when results must agree.
-Read [references/upgrade-behavior.md](references/upgrade-behavior.md) first.
+An upgrade can change how stored objects behave: integer ranges, `LIKE`
+escapes, operator grouping, reserved words (`USING`, `LATERAL`), view column
+types, and expression indexes. Rehearse the upgrade on a branch, inspect
+`SHOW CREATE TABLE` and `SHOW CREATE VIEW`, and keep all nodes on one version
+when results must agree. Read
+[references/upgrade-behavior.md](references/upgrade-behavior.md) first.
 
 ## Choices you cannot change in place
 
-Each of these needs a logical dump and reimport. See
+Each of these needs a logical dump and reimport into a new target. See
 [references/dump-and-reimport.md](references/dump-and-reimport.md).
 
-- **Routing mode.** A cluster records `key_range_sharding` once, when it is
-  created. A node set to the other mode refuses to start (`CADB0600`). Reimport
-  into a new cluster.
-- **Storage engine.** Solarium does not read RocksDB files, and RocksDB does not
-  read Solarium files.
+- **Routing mode.** `key_range_sharding` is recorded when the cluster is
+  created. A node set to the other mode refuses to start (`CADB0600`).
+- **Storage engine.** Solarium and RocksDB do not read each other's files.
 - **Storage revision.** A newer revision does not read older files.
-- **Standalone to cluster.** A standalone node refuses every join. Reimport into
-  a cluster. To grow later, start one node in cluster mode.
+- **Standalone to cluster.** A standalone node refuses every join. To grow
+  later, start one node in cluster mode.
 
 ## Common mistakes
 
-- Running a migration straight on production without a branch rehearsal.
-- Adding `FORCE` to a `DROP` "to clean up". It removes the safety net.
 - Assuming time travel reaches days back. By default history follows
   `kahuna.pitr_window_seconds` (3600 seconds). Older reads fail with `CADB0847`.
 - Using `NOT IN (SELECT id FROM orders)` in a time-travel `INSERT ... SELECT`.
   Every subquery reads the same historical snapshot, not the live table. Copy
   the snapshot to a side table first, then diff against the live table.
-- Retrying a `CADB0506` failure unchanged. It always fails again.
-- Running a mass `UPDATE` to fill a new column instead of a column `DEFAULT`.
-- Expecting `DROP DATABASE` on a branch to be recoverable. It is immediate.
-- Trying to drop a parent database that has branches (`CADB0508`). Drop the
-  leaves first.
-- Leaving rehearsal branches alive. They pin source history and disk space.
+- Leaving a transaction with DDL open. It blocks all other DDL in the database.
 - Pointing a restore at the live `data_dir`, or its `kv` or `wal` subdirectory
   (`CADB0707`).
-- Using the backup API from a remote host with authentication off. The server
-  accepts only loopback callers then. Others get `CADB0517`.
 - Dropping an index first when you replace it on a live table. Create the new
   one, verify the plan, then drop the old one.
-- Forgetting that `camus-dump` does not export passwords or superuser status.
+- Forgetting that `camus-dump` exports no views, passwords, or superuser status.
 
 ## References
 
-- [references/online-ddl.md](references/online-ddl.md): read before writing
-  any `ALTER TABLE`, index, or `UPDATE ... FROM` migration, or when a DDL
-  error appears.
+- [references/online-ddl.md](references/online-ddl.md): read before any
+  `ALTER TABLE`, index, `BEGIN ... COMMIT` migration, or backfill, or on a DDL error.
 - [references/branching.md](references/branching.md): read when creating,
   inspecting, or dropping branches.
 - [references/recovery-playbook.md](references/recovery-playbook.md): read
@@ -337,14 +336,15 @@ Each of these needs a logical dump and reimport. See
 - [references/dump-and-reimport.md](references/dump-and-reimport.md): read when
   moving data between servers or storage revisions.
 - [references/upgrade-behavior.md](references/upgrade-behavior.md): read before
-  a server upgrade, or when a stored view, `CHECK`, or column acts differently
-  after one.
+  an upgrade, or when a stored object acts differently after one.
 
 Public docs, under `https://camusdb.github.io/docs/` (append the page name):
-`sql-schema`, `sql-indexes`, `distributed-schema`, `database-branching`,
+`sql-schema`, `sql-indexes`, `distributed-schema`,
+`sql-transactions#transactional-schema-changes`, `database-branching`,
 `transaction-limits`, `time-travel-reads`, `insert-select-and-ctas`,
-`recover-dropped-objects`, `truncate-table`, `backup-and-restore`, `camus-dump`,
-`logical-dump-and-reimport`, `key-range-sharding`, `growing-a-one-node-cluster`,
-`configuration`, `wal-recovery`, `cluster#check-storage-health`, `views`,
-`databases`, `sql-writes`, `joins-and-subqueries`, `error-codes`, and
-`csharp-extensions`.
+`recover-dropped-objects`, `truncate-table`, `check-constraints`,
+`foreign-keys`, `materialized-views`, `sequences`, `backup-and-restore`,
+`camus-dump`, `logical-dump-and-reimport`, `key-range-sharding`,
+`growing-a-one-node-cluster`, `configuration`, `settings-reference`,
+`wal-recovery`, `cluster#check-storage-health`, `views`, `databases`,
+`sql-writes`, `joins-and-subqueries`, `error-codes`, and `csharp-extensions`.

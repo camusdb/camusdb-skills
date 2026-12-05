@@ -39,33 +39,37 @@ Give each fix as CamusDB SQL. Quote the exact error code when an item is an
 | ID | Check | Detection | Fix |
 | --- | --- | --- | --- |
 | A1 | Table has a primary key | `CREATE TABLE` with no `PRIMARY KEY` | Add one. Otherwise `CADB0400`. |
-| A2 | No precision on `NUMERIC` | `NUMERIC(p, s)` or `DECIMAL(p, s)` | Use `NUMERIC`. Add a `CHECK` for range rules. |
+| A2 | No precision on `NUMERIC` | `NUMERIC(p, s)` or `DECIMAL(p, s)` | Use `NUMERIC`. Add a `CHECK` for range rules. Otherwise `CADB0533`. |
 | A3 | `DESC` only on fixed-width types | `DESC` on a `STRING` or `BYTES` key or index column | Use `ASC`. Fails with `InvalidInput`. |
-| A4 | Arrays used correctly | `ARRAY` in a primary key or index key; `ARRAY(ARRAY(...))`; `ARRAY(NUMERIC)`; `ARRAY(JSONB)` | Move to a child table, or use `INCLUDE`. An array of documents is one `JSONB` document. |
+| A4 | Arrays used correctly | `ARRAY` in a primary key, unique key, or index key (fails even on an empty table); `ARRAY(ARRAY(...))`; `ARRAY(NUMERIC)`; `ARRAY(JSONB)` | Move to a child table, or use `INCLUDE`. An array of documents is one `JSONB` document. A key fails with `CADB0400`. |
 | A5 | Supported foreign-key actions | `CASCADE`, `SET NULL`, `SET DEFAULT`, `MATCH FULL`, `MATCH PARTIAL`, `DEFERRABLE`, `INITIALLY DEFERRED` | Use `NO ACTION` or `RESTRICT`. Otherwise `CADB0533`. |
 | A6 | No foreign-key cycle | Table A references B and B references A, or a longer loop | Remove one edge. Otherwise `CADB0416`. Self-reference is fine. |
 | A7 | Valid foreign-key target | Target is not exactly the parent primary key or a unique index; types differ; target is a view or in another database | Fix the target. Otherwise `CADB0415`. |
 | A8 | TTL and foreign keys apart | A TTL table is a foreign-key parent, in either order | Drop TTL or the foreign key. Otherwise `CADB0533`. |
 | A9 | `STORAGE` on variable-length types only | `STORAGE` on a type other than `STRING`, `BYTES`, `JSONB`, `ARRAY` | Remove it. Otherwise `CADB0414`. |
-| A10 | Valid `CHECK` | Subquery, aggregate, `now()`, `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`, unknown column or function, wrong argument count, a non-boolean condition such as `CHECK (qty)`, a known type mismatch; a named column-level check | Rewrite as a deterministic one-row boolean predicate. Name it at table level. New checks fail at definition time. |
+| A10 | Valid `CHECK` | Subquery, aggregate, `now()`, `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`, `nextval`, unknown column or function, wrong argument count, a non-boolean condition such as `CHECK (qty)`, a known type mismatch; a named column-level check; a constraint name used twice in one table | Rewrite as a deterministic one-row boolean predicate. Name it at table level, with a unique name. New checks fail at definition time (`CADB0400`). |
 | A11 | Valid `INCLUDE` | `INCLUDE` on a primary key; a column in both key and `INCLUDE`; `ASC`/`DESC` in `INCLUDE` | Fix the list. |
 | A12 | Index size limits | More than 32 key plus `INCLUDE` columns; `INCLUDE` payload above 4 KiB | Trim the index. |
-| A13 | No foreign syntax | `STORING`, hash-sharded index, `ttl_expire_after`, a five-field cron, an expression in `ttl_expiration_expression`, `CYCLE` on a sequence, negative `INCREMENT`, a space instead of `T` in `TIMESTAMP '...'` | Use the CamusDB form in [ddl-syntax.md](ddl-syntax.md). |
+| A13 | No foreign syntax | `STORING`, hash-sharded index, `ttl_expire_after`, a five-field cron, an expression in `ttl_expiration_expression`, `CYCLE` on a sequence (`CADB0533`), negative `INCREMENT`, a space instead of `T` in `TIMESTAMP '...'`, an hour-only offset such as `+00`, a `0xFF` literal | Use the CamusDB form in [ddl-syntax.md](ddl-syntax.md). |
 | A14 | Identifiers quoted correctly | Identifiers in double quotes; an unquoted reserved word as a name, such as `using`, `lateral`, `comment`, or a type keyword | Use backticks. Double quotes make a string. |
-| A15 | Documented DDL forms only | A bare `DROP INDEX name`; `CONSTRAINT x UNIQUE (a, b)`; inline `INDEX name (...)`; a column type change | Use `DROP INDEX name ON t` or `DROP INDEX t.name`, `UNIQUE KEY`, `KEY`. For a type change, add a new column, copy in batches, then drop the old one. |
-| A16 | Valid defaults | A function default with arguments; a type mismatch such as `gen_id()` on `UUID`; a string default longer than the column bound; a typed literal without parentheses, such as `DEFAULT DATE '2026-03-15'` | Fix the default. Write `DEFAULT (DATE '2026-03-15')`. |
-| A17 | `nextval` placement | `nextval` in `UPDATE ... SET`, a filter, a view body, a `CHECK`, or a nested `SELECT` without `FROM` | Use it only in `INSERT ... VALUES`, defaults, or a top-level `SELECT` without `FROM`. Otherwise `CADB0547`. |
+| A15 | Documented DDL forms only | A bare `DROP INDEX name`; `CONSTRAINT x UNIQUE (a, b)`; inline `INDEX name (...)`; a column type change; `ADD PRIMARY KEY` on a table that has one | Use `DROP INDEX name ON t` or `DROP INDEX t.name`, `UNIQUE KEY`, `KEY`. For a type change, add a new column, copy in batches, then drop the old one. |
+| A16 | Valid defaults | A volatile call inside a larger expression, such as `DEFAULT (random() * 10)`; a default that reads a column or a parameter, or holds a subquery, an aggregate, a window function, or a session function; a type the column cannot hold, such as `gen_id()` on `UUID`; a string default longer than the column bound; a typed literal without parentheses, such as `DEFAULT DATE '2026-03-15'` | Fix the default. A deterministic expression such as `DEFAULT (1 + 2)` is fine. Write `DEFAULT (DATE '2026-03-15')`. Most of these fail with `CADB0400`. |
+| A17 | `nextval` placement | `nextval` in `UPDATE ... SET`, a filter, a view body, or a nested `SELECT` without `FROM`; `nextval` in a `CHECK` | Use it only in `INSERT ... VALUES`, defaults, or a top-level `SELECT` without `FROM`. Otherwise `CADB0547`, or `CADB0400` in a `CHECK`. |
 | A18 | Safe `ADD COLUMN` | `ADD COLUMN ... NOT NULL` with no `DEFAULT` on a table with rows | Add a `DEFAULT`, or add nullable, fill, then `SET NOT NULL`. Otherwise `CADB0301`. |
-| A19 | Safe drops and renames | `DROP COLUMN` of an indexed column; `DROP COLUMN`, `DROP TABLE`, or `TRUNCATE` that breaks a foreign key; `DROP COLUMN` or `RENAME COLUMN` of a column that a trigger names in its C# body or maps as a typed row | Drop the index, constraint, or trigger first. Otherwise `CADB0530`. |
-| A20 | Name collisions | Two names that differ only in case; a sequence named like a table or view; database `_system` or `information_schema` | Rename. |
+| A19 | Safe drops and renames | `DROP COLUMN` of a column that an index uses, as a key, an `INCLUDE` column, or an expression input; `DROP COLUMN` of a column that a `CHECK` or a view reads; `DROP COLUMN`, `DROP TABLE`, or `TRUNCATE` that breaks a foreign key or a view; `DROP COLUMN` or `RENAME COLUMN` of a column that a trigger names in its C# body or maps as a typed row | Drop the index, constraint, view, or trigger first. Otherwise `CADB0530`. A `RENAME COLUMN` updates `CHECK` constraints by itself. |
+| A20 | Name collisions | Two names that differ only in case; a sequence named like a table or view (`CADB0013`, `CADB0524`, `CADB0542`); a table, view, or column name with the reserved prefix `__camus_rel_` or `__camus_col_`; database `_system` or `information_schema` | Rename. |
 | A21 | Database exists | Table DDL before `CREATE DATABASE` | Add `CREATE DATABASE IF NOT EXISTS`. Otherwise `CADB0010`. |
 | A22 | Owned sequence untouched | `DROP SEQUENCE` on an identity sequence | Drop the column instead. Otherwise `CADB0548`. |
 | A23 | `JSONB` is not a key | `JSONB` column in a primary key, `UNIQUE`, ordered index key, or foreign key | Use a GIN index, or a typed column for the value. A key or an ordered index fails with `CADB0400`. |
 | A24 | Valid GIN index | GIN index on a non-`JSONB` column, on two columns, with `INCLUDE`, or with `DESC` | One `JSONB` column only. Otherwise `CADB0400`. |
-| A25 | No unsupported `JSONB` index | Expression index on `(doc ->> 'k')` | Not yet supported. Use a GIN index with `doc ->> 'k' = text`, or a typed column. |
+| A25 | Valid index expressions | An expression index with a clock function, a subquery, a non-immutable or extension function, a time-zone form of `date_trunc`, `date_part`, or `to_char`, or a `JSONB` result such as `(doc -> 'k')`; an expression in a primary key, a GIN index, or `INCLUDE` | Index a deterministic expression of the row, such as `((doc ->> 'k'))` or `((lower(email)))`. A refused expression fails with `CADB0423`. |
 | A26 | Supported integer names | `INT16` or `INT32` | Use `SMALLINT`, `INT`, `BIGINT`, or `INT64`. |
 | A27 | No collation clause | `COLLATE ...` on a column or in a query | Remove it. Strings sort in binary UTF-16 order. Use `LOWER` for case-insensitive matches. |
 | A28 | No stored interval | An `INTERVAL` column; an interval as an array element; CTAS or a materialized view that projects an interval | `INTERVAL` is expression-only. Store `CAST(i AS STRING)` in a `STRING` column. Cast the text back to `INTERVAL` on read. |
+| A29 | Index keys name each column once | A key list such as `(year, YEAR)` or `(a, b, a)` | Name each key column once. Put extra columns in `INCLUDE`. Otherwise `CADB0400`. |
+| A30 | Primary keys never change | Application code or a migration that runs `UPDATE ... SET` on a primary key column | Delete the row and insert it with the new key, or use an immutable `OID`/`UUID` key. Otherwise `CADB0400`. |
+| A31 | Writable views only | `INSERT`, `UPDATE`, or `DELETE` on a view with a join, aggregate, `DISTINCT`, `LIMIT`, set operation, or `WHERE` subquery; on a materialized view; on a computed view column; an upsert or joined write on a view | Write to the table. Otherwise `CADB0525`, `CADB0526`, or `CADB0533`. |
+| A32 | Autocommit-only statements | `TRUNCATE`, `REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`, `CREATE` or `REFRESH MATERIALIZED VIEW`, or `RELINK` inside `BEGIN ... COMMIT` | Move them out of the transaction. Otherwise `CADB0538`. |
 
 ## B. Hotspots and contention (HIGH)
 
@@ -97,6 +101,9 @@ Give each fix as CamusDB SQL. Quote the exact error code when an item is an
 | C13 | MEDIUM | `CHAR(N)` padding is not expected | Code that relies on PostgreSQL `CHAR` padding or trailing-space trimming | `CHAR(N)` is a maximum. `'ab'` differs from `'ab '`. Trim in the application. |
 | C14 | MEDIUM | Stored `LIKE` patterns escape literals | A `CHECK` with `LIKE` on a literal `_` or backslash, such as `LIKE 'A_%'` meant as `A_` | Escape it: `LIKE 'A\_%'`. Stored patterns use the new rules after an upgrade. |
 | C15 | LOW | Stored checks have the intended grouping | A check written for the old precedence, such as `a = b IS NULL` | Read `SHOW CREATE TABLE`. Recreate the check if the saved parentheses differ from the intent. |
+| C16 | MEDIUM | Views used for writes keep rows in view | A writable view that restricts rows, such as `WHERE tenant_id = 7`, and has no check option | Add `WITH CHECK OPTION`. Without it, an `INSERT` through the view can write a row the view hides. |
+| C17 | LOW | Sized casts in stored checks and views | A `CHECK` or view from an older build with `CAST(x AS STRING(N))` | Recreate it. An older build could drop the length, and the cast then kept the whole value. |
+| C18 | MEDIUM | Explicit truncation is intended | `CAST(x AS STRING(N))` or `BYTES(N)` in a write path | The cast cuts the value with no error. Use it only when a cut is wanted. A plain write of a long value fails with `CADB0302`. |
 
 ## D. Cost (MEDIUM)
 
@@ -114,8 +121,9 @@ Give each fix as CamusDB SQL. Quote the exact error code when an item is an
 | D10 | Native identifier types | UUID or ObjectId text in `STRING` | Use `UUID` or `OID`. |
 | D11 | Sequence cache sized | Busy free-standing sequence with `CACHE 1` | Declare a larger `CACHE n` in `CREATE SEQUENCE` if gaps are acceptable. Unused cached values can be skipped. |
 | D12 | Foreign-key index exists | Child foreign key with no index on its columns | Fine, CamusDB creates a `~fk_` index. Count it as one more write per insert. Report as `LOW`. |
-| D13 | Right column for JSON | JSON in `STRING` when queries read inside it; `JSONB` when the exact input text must survive | Use `JSONB` to query inside. Use `STRING` to keep the text. |
+| D13 | Right column for JSON | JSON in `STRING` when queries read inside it; `JSONB` when the exact input text must survive; a duplicate column only to index one JSON field | Use `JSONB` to query inside. Use `STRING` to keep the text. Index one field with `CREATE INDEX ... ((doc ->> 'k'))`. Keep a typed column only for a foreign key. |
 | D14 | GIN index fits its documents | GIN index over documents with many leaves, or a key that every document holds | Each distinct leaf costs one write and counts toward `CADB0506`. A frequent key takes a wide range lock under Serializable. |
+| D15 | Case-insensitive lookups use an expression index | A `lower(email)` shadow column kept by the application, or `WHERE lower(email) = ...` with no matching index | `CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)))`. Use the same expression in queries. Confirm `expressions=[...]` in `EXPLAIN`. |
 
 ## E. Documentation (LOW)
 

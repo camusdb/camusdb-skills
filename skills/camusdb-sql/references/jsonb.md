@@ -159,6 +159,8 @@ SELECT t.id, e.key FROM events AS t, jsonb_each(t.payload) AS e;
 - An argument can read a column of a `FROM` source to its left, as in
   `FROM t, jsonb_each(t.doc)`. The function then runs for each left row. `LATERAL`
   is implicit. See [ctes-and-lateral.md](ctes-and-lateral.md).
+- One read makes at most `max_table_function_rows` rows (default 5,000,000), or
+  the statement fails with `CADB0561`.
 - A document of the wrong kind fails before the first row.
 - `key` is reserved, but `SELECT key` and `e.key` work as column references.
 
@@ -217,4 +219,4 @@ distinct leaf of an indexed document counts against the transaction mutation lim
 | `jsonpath`, `@?`, `@@`, `jsonb_path_query` | Not supported. |
 | `doc['key']` | Not supported. Write `doc -> 'key'`. |
 | `row_to_json`, `jsonb_to_record`, `jsonb_populate_record` | Not supported. |
-| Expression index on `(doc ->> 'k')` | Not supported yet. |
+| Expression index on `(doc ->> 'k')` | Supported. See the `camusdb-schema-design` skill. |

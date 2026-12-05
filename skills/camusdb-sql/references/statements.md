@@ -22,16 +22,22 @@ columns, `ALTER TABLE`, `CREATE INDEX`, sequences) belongs to the
 | `DATETIME` | `'2026-03-15T12:00:00Z'` (UTC, ISO-8601), `TIMESTAMP '...'`, `DATETIME '...'` |
 | `INTERVAL` | `INTERVAL '7 days'`, `INTERVAL 3 HOUR`, `'1 day'::interval`. Expression only; see "Intervals" in [functions.md](functions.md). |
 | `BYTES` | `X'DEADBEEF'` or `x'...'`, an even digit count |
-| `ARRAY(T)` | `ARRAY[1, 2, 3]`, `ARRAY[]` |
+| `ARRAY(T)` | `ARRAY[1, 2, 3]`, `ARRAY[]`. The elements take one common type, by the `CASE` rule: `ARRAY[1, 2.5]` is `ARRAY(FLOAT64)`. `ARRAY[1, true]` and `ARRAY[1, '2']` fail with `CADB0400`. |
 | `JSONB` | `JSONB '{"a": 1}'`, `'{"a": 1}'::jsonb` |
 
-CamusDB parses date and datetime text as UTC. The date functions reject a
-timestamp string with no `Z` or offset, such as `'2024-06-15 10:30:00'`.
+A cast or a typed literal converts datetime text with an offset to UTC, and
+reads text with no offset, such as `'2026-03-15T12:00:00'`, as UTC. An hour-only
+offset such as `+00` (pg_dump output) fails: write `+00:00` or `Z`. The date
+functions are stricter: they reject a timestamp string with no `Z` or offset,
+such as `'2024-06-15 10:30:00'`.
 
 A typed literal (`DATE '...'`, `TIMESTAMP '...'`, `DATETIME '...'`) is the same as
 a cast of its text. It gives an expression its type without a target column. Put
 `T` between the date and the time: `TIMESTAMP '2026-03-15 12:00:00'` is refused.
 In a column default, wrap it in parentheses: `DEFAULT (DATE '2026-03-15')`.
+
+Text in the right form with a field out of range fails with a message that names
+the field: `DATE '2026-02-30'` reports that February 2026 has 28 days.
 
 ## Queries
 
@@ -90,8 +96,10 @@ a CROSS JOIN LATERAL (SELECT ...) AS x          -- also comma, [INNER] JOIN, LEF
 fn(args) [[AS] alias[(col)]]                    -- set-returning function: generate_series, jsonb_each
 ```
 
-`FULL [OUTER] JOIN` and a `RIGHT JOIN` after another join fail with `CADB0533`.
-`SELECT *` over a `RIGHT JOIN` lists the preserved table's columns first.
+`FULL [OUTER] JOIN` and a `RIGHT JOIN` after another join fail with `CADB0533`
+(`FULL JOIN` after an aliased left table is a syntax error). `NATURAL JOIN` and
+`JOIN ... USING (...)` are syntax errors. `SELECT *` over a `RIGHT JOIN` lists the
+preserved table's columns first.
 `WITH`, `LATERAL`, `VALUES` sources, and derived-table column lists are in
 [ctes-and-lateral.md](ctes-and-lateral.md). A table-function argument can read
 columns of sources to its left; the function then runs for each left row.
@@ -139,6 +147,10 @@ each outer row.
   grouped, aggregate, or windowed select list fails with `CADB0533`.
 - A scalar subquery gives `NULL` for zero rows. More than one row is an error. It
   takes its inner output name. Alias it anyway for callers and stored definitions.
+- A correlated scalar subquery with an aggregate has the type of its result:
+  `(SELECT MAX(o.created_at) ...)` gives a `DATETIME` column. A view created on an
+  earlier release can keep the old `STRING` type. If `CREATE OR REPLACE VIEW` then
+  fails with `CADB0529`, drop the view and create it again.
 - `IN` and `NOT IN` need a one-column subquery. A multi-column one is refused.
 - A scalar, `IN`, `ANY`, or `ALL` subquery accepts `SELECT *` or `SELECT alias.*`
   when it expands to exactly one column. More than one column is refused.
@@ -155,11 +167,15 @@ each outer row.
   `EXISTS (SELECT 1 / 0 FROM posts)` does not divide. Unknown names and known type
   mistakes there still fail. Aggregates, `HAVING`, `OFFSET`, and `LIMIT 0` keep
   their meaning. `LIMIT 0` is false without a read.
-- A correlated `EXISTS` body can use joins, views, derived tables, set operations,
-  aggregates, `GROUP BY`, `HAVING`, window functions, `OFFSET`, and nested
-  subqueries. It can omit `FROM` and read only outer values.
-- In a correlated `EXISTS` body, an outer name inside a table-function argument is
-  not supported. A column of a source to the left in the same `FROM` works.
+- A correlated `EXISTS` body can use aggregates, `GROUP BY`, `HAVING`, window
+  functions, `OFFSET`, and nested subqueries. It can omit `FROM` and read only
+  outer values. The docs disagree on a correlated `EXISTS` body that reads several
+  sources (a join, a view, a derived table, a set operation). Test such a body
+  before you rely on it, or rewrite it as a join.
+- The docs also disagree on an outer name inside a table-function argument of a
+  correlated subquery, such as `EXISTS (SELECT 1 FROM generate_series(1, t.n) g
+  WHERE g = 2)`. Test it before you rely on it. A column of a source to the left
+  in the same `FROM` works.
 - A simple one-table `EXISTS` can seek an index on the correlated columns. Other
   bodies run the full query pipeline. A result can be reused for repeated outer
   values within one statement. See `camusdb-query-performance`.
@@ -176,11 +192,23 @@ WHERE active = true;
 ```
 
 `AS OF SYSTEM TIME` reads a past snapshot. A plain read with it runs in
-autocommit only. It applies to every join and subquery of the statement. When
-retention has removed history that the read needs, it fails with `CADB0847`
-`SnapshotTooOld` (HTTP 409). A retry at the same timestamp cannot succeed: choose a
-newer timestamp, or begin a new transaction. See
-https://camusdb.github.io/docs/time-travel-reads.
+autocommit only; in an explicit transaction it fails with `CADB0409`. Write it
+once, after the last `FROM` source of the outer query. It applies to every join
+and subquery of the statement.
+
+- A clause on a subquery, a CTE body, a derived table, a `LATERAL` body, or one
+  operand of a set operation fails with `CADB0409`. To read a set operation in the
+  past, wrap it in a derived table and put the clause on the outer query:
+  `SELECT * FROM (q1 UNION q2) AS ids AS OF SYSTEM TIME '-10m'`.
+- In a write, only the outer source query of `INSERT ... SELECT` and CTAS takes the
+  clause. A clause in any subquery of `INSERT`, `UPDATE`, or `DELETE` fails with
+  `CADB0409` before the write.
+- When retention has removed history that the read needs, it fails with
+  `CADB0847` `SnapshotTooOld` (HTTP 409). A retry at the same timestamp cannot
+  succeed: choose a newer timestamp, or begin a new transaction. In a branch
+  database, a snapshot before the fork fails with `CADB0850`.
+
+See https://camusdb.github.io/docs/time-travel-reads.
 
 `UNION`, `INTERSECT`, `EXCEPT`, window functions (`OVER`), and `generate_series` are
 in [set-and-window.md](set-and-window.md). `WITH`, `WITH RECURSIVE`, `LATERAL`, and
@@ -197,9 +225,9 @@ INSERT INTO t [(col, ...)] VALUES (expr | DEFAULT, ...) [, (...)] [RETURNING lis
 INSERT INTO t [(col, ...)] SELECT ... [RETURNING list];
 INSERT ... ON CONFLICT [(col, ...) | ON CONSTRAINT name] DO NOTHING [RETURNING list];
 INSERT ... ON CONFLICT ((col, ...) | ON CONSTRAINT name)
-  DO UPDATE SET col = expr [, ...] [WHERE cond] [RETURNING list];
+  DO UPDATE SET col = expr | DEFAULT [, ...] [WHERE cond] [RETURNING list];
 UPSERT INTO t [(col, ...)] { VALUES ... | SELECT ... } [RETURNING list];
-UPDATE t SET col = expr [, ...] WHERE condition [LIMIT n] [RETURNING list];
+UPDATE t SET col = expr | DEFAULT [, ...] WHERE condition [LIMIT n] [RETURNING list];
 DELETE FROM t WHERE condition [LIMIT n] [RETURNING list];
 UPDATE t [AS a] SET col = expr [, ...] [FROM sources] WHERE condition [RETURNING list];
 DELETE FROM t [AS a] [USING sources] WHERE condition [RETURNING list];
@@ -214,6 +242,16 @@ within the retention window.
 
 - Without a column list, `INSERT` targets every column in schema order.
 - `WHERE` is required in `UPDATE` and `DELETE`.
+- `DEFAULT` in `INSERT ... VALUES` or `UPSERT ... VALUES` gives the value of an
+  omitted column: a constant, a function evaluated for the row, or the next value
+  of a sequence or identity column.
+- `SET col = DEFAULT` in `UPDATE` or `ON CONFLICT DO UPDATE` resets the column. A
+  function default runs for each updated row. A column with no declared default
+  gets `NULL`, and its constraints apply. A sequence default fails with
+  `CADB0533`: assign a value. `DEFAULT` must be the whole value:
+  `SET quantity = DEFAULT + 1` fails with `CADB0400`.
+- In a read-only transaction, every write and CTAS fails with `CADB0849` before it
+  changes anything. See the `camusdb-transactions` skill.
 - `RETURNING list` is a select list over the target table: `*`, columns,
   scalar expressions, `AS` aliases, parameters. A joined write refuses a bare `*`.
 - `RETURNING` returns the stored row image: the inserted row, the new row after
@@ -276,12 +314,13 @@ WHERE d.account_id = a.id;
 Limits:
 
 - `WHERE` is required. Write `WHERE TRUE` to change every matching row.
-- `LIMIT` is not supported in these forms. A plain `UPDATE` and `DELETE` keep it.
+- `LIMIT` is not supported in these forms, nor in an `UPDATE` or `DELETE` whose
+  target has an alias. A plain `UPDATE` and `DELETE` keep it.
 - `RETURNING` takes target columns and target expressions only. A source column or
   a bare `RETURNING *` fails with `CADB0400`. A target alias without `FROM` or
   `USING` still allows `RETURNING *`.
-- A primary-key assignment, `EXPLAIN UPDATE`, and `EXPLAIN DELETE` are not supported
-  in these forms.
+- A primary-key assignment is not supported in these forms. `EXPLAIN` does not
+  take any `UPDATE` or `DELETE`, joined or plain: it is a syntax error.
 - Privileges: `UPDATE` or `DELETE` on the target, and `SELECT` on every relation
   the statement reads, the target included.
 - `USING` is reserved. Quote a name `using` with backticks. `using_id` is fine.
@@ -367,6 +406,10 @@ CREATE TABLE [IF NOT EXISTS] new_t AS SELECT ... [WITH DATA | WITH NO DATA];
 - A scalar subquery keeps its declared type even when its value is `NULL`. So
   `SELECT (SELECT MAX(amount) FROM payments) AS largest_payment` makes a typed column
   over an empty table. An untyped `SELECT NULL AS x` is still refused.
+- A parameter in the select list takes the type of its bound value: a `FLOAT64`
+  `@price` in `SELECT @price AS price` makes a `FLOAT64` column. A `NULL`
+  parameter makes a `STRING` column. Write `CAST(@price AS FLOAT64)` to fix the
+  type. `INSERT ... SELECT` types its source expressions the same way.
 - `WITH DATA` is the default. `IF NOT EXISTS` skips the query when the table exists.
 - `INSERT INTO t SELECT ... FROM t` terminates; the source is read first.
 - CTAS copies the result shape only: no index, constraint, default, or comment.
@@ -377,10 +420,17 @@ CREATE TABLE [IF NOT EXISTS] new_t AS SELECT ... [WITH DATA | WITH NO DATA];
   name, but an expression such as `MAX` inside it still needs an alias.
 - CTAS makes `INT64` integer columns, also from a `SMALLINT` or `INT` source. It
   cannot store an `INTERVAL` column: cast it to `STRING`.
-- CTAS commits the table before the rows. A failed load drops the table again. If
-  that drop fails, an empty table stays.
+- In an explicit transaction, with transactional DDL on (the default), CTAS
+  publishes the table and its rows together, and a rollback discards both. The
+  rows count against the transaction limits.
+- In autocommit, CTAS publishes the table before the rows. Other sessions can see
+  it empty until the rows commit. A failed load drops the table again. If that drop
+  fails, an empty table stays. If the commit outcome is unknown, the table stays:
+  check the rows before you replay the copy.
 - A source with `AS OF SYSTEM TIME` copies historical rows into the present. It also
   works inside an explicit transaction. It takes no lock and no commit dependency.
+  Put the clause on the outer source query only. In a subquery it fails with
+  `CADB0409`.
 - The isolation level and locking mode decide what a live source does:
   - Serializable: an exclusive range lock over the scanned range until commit.
   - Read Committed, pessimistic: no lock and no dependency.
@@ -397,19 +447,24 @@ CREATE TABLE [IF NOT EXISTS] new_t AS SELECT ... [WITH DATA | WITH NO DATA];
 ## Views
 
 ```sql
-CREATE [OR REPLACE] VIEW v [(c1, c2, ...)] AS SELECT ...;
+CREATE [OR REPLACE] VIEW v [(c1, c2, ...)] AS SELECT ...
+  [WITH [LOCAL | CASCADED] CHECK OPTION];
 ALTER VIEW v RENAME TO v2;
 ALTER VIEW v OWNER TO user_name;               -- superuser or current owner
 DROP VIEW v [CASCADE];
-SHOW VIEWS [LIKE 'pattern'];
+SHOW VIEWS [LIKE 'pattern'];                   -- name and comment
 SHOW CREATE VIEW v;
+COMMENT ON VIEW v IS 'text' | NULL;
 ```
 
 - `CREATE OR REPLACE` keeps the owner and may only append columns.
 - `SHOW CREATE VIEW` prints a normalized definition that parses again.
 - `max_view_expansion_depth` (default 32) caps nesting. A cycle fails with `CADB0528`.
+- A view that expands too much fails with `CADB0563`, and the message names the
+  setting: `max_view_expanded_relations` (10,000) and `max_view_expanded_nodes`
+  (2,000,000) per statement, and limits on one definition at `CREATE`. The tables
+  of view bodies also count against `max_tables_per_statement` (`CADB0564`).
 - Names starting with `__camus_rel_` (relations) and `__camus_col_` (columns) are reserved.
-- `WITH [LOCAL | CASCADED] CHECK OPTION` parses and is stored, but nothing enforces it.
 - A body can be a set operation. A subquery in the body's `WHERE` reads with the
   owner's privileges. A set operation deeper in the body cannot use `*`.
 - Every output column needs a name. A body may not mix `*` with other columns.
@@ -424,9 +479,44 @@ SHOW CREATE VIEW v;
   supported.
 - A view can be the source of CTAS, `INSERT ... SELECT`, or a materialized view. It
   reads with the rules of an ordinary `SELECT`.
-- A view runs with its owner's privileges. Every view is read-only (`CADB0525`).
+- A view runs with its owner's privileges.
 - `DROP TABLE` and `DROP COLUMN` fail while a view depends on them (`CADB0530`).
   `DROP VIEW ... CASCADE` exists. `DROP TABLE ... CASCADE` does not.
+
+### Write through a view
+
+`INSERT`, `UPDATE`, and `DELETE` can target a simple view. CamusDB rewrites the
+statement onto the base table. It runs in your transaction, with the table's
+locks, constraints, triggers, and limits.
+
+```sql
+CREATE VIEW acme_orders AS
+  SELECT id, customer, total FROM orders WHERE customer = 'acme'
+  WITH CHECK OPTION;
+INSERT INTO acme_orders (id, customer, total) VALUES (10, 'acme', 5);
+UPDATE acme_orders SET total = total + 1 WHERE TRUE;    -- acme's rows only
+```
+
+- The body must read exactly one table, or one view that you can write through.
+  It must have no aggregate, window function, `GROUP BY`, `DISTINCT`, `LIMIT`,
+  `OFFSET`, set operation, or subquery in its `WHERE`. Any other view fails with
+  `CADB0525`, and the message names the rule. A materialized view, and a view over
+  one, takes no writes. There are no rules and no `INSTEAD OF` triggers.
+- `UPDATE` and `DELETE` see only the rows the view shows: the body's `WHERE` is
+  added. `RETURNING` names the view's columns.
+- On `INSERT`, a column the view hides gets its default. A statement cannot name a
+  hidden column (`CADB0404`). A write to a computed column fails with `CADB0526`.
+- `ON CONFLICT`, `UPSERT`, `UPDATE ... FROM`, and `DELETE ... USING` on a view fail
+  with `CADB0533`. Write to the table.
+- Without a check option, an `INSERT` can write a row the view does not show.
+  `WITH CHECK OPTION` refuses such a row with `CADB0527`. A condition that is
+  `NULL` also fails, unlike a `CHECK` constraint. `CASCADED` (the default) checks
+  this view and every view below it. `LOCAL` checks this view, and below it only
+  views with their own check option. `CREATE VIEW` checks that the body can be
+  written through. A view below it is checked at write time.
+- You need the write privilege on the view, not on the table. The view's owner
+  needs it on the table, plus `SELECT` for `UPDATE` and `DELETE`. Otherwise the
+  write fails with `CADB0517`. A subquery you write reads with your privileges.
 
 ## Materialized views
 
@@ -438,8 +528,11 @@ DROP MATERIALIZED VIEW [IF EXISTS] mv [CASCADE];
 SHOW MATERIALIZED VIEWS [LIKE 'pattern'];
 SHOW CREATE MATERIALIZED VIEW mv;
 CREATE INDEX mv_idx ON mv (col);
+COMMENT ON MATERIALIZED VIEW mv IS 'text' | NULL;
 ```
 
+- Run `CREATE MATERIALIZED VIEW` and `REFRESH` in autocommit. In an explicit
+  transaction they fail with `CADB0538` while transactional DDL is on (the default).
 - `WITH NO DATA` makes reads fail with `CADB0531` until a refresh. `CONCURRENTLY`
   fails with `CADB0533`.
 - A materialized view gets a generated `id` key. You can index it.
@@ -452,7 +545,8 @@ CREATE INDEX mv_idx ON mv (col);
 - One refresh at a time per view, cluster-wide. A second one fails with `CADB0532`.
 - The rebuild writes `materialized_view_refresh_chunk_rows` rows per
   transaction (default 10000), so it is not bound by the mutation limit.
-- `REFRESH ... WITH NO DATA` empties the view. `TRUNCATE` on it fails.
+- `REFRESH ... WITH NO DATA` empties the view. `TRUNCATE` and DML on it fail with
+  `CADB0525`.
 - Tables, views, and materialized views share one namespace.
 - `DROP TABLE` refuses a materialized view. Use `DROP MATERIALIZED VIEW`.
 
@@ -502,8 +596,11 @@ SHOW RANGES FROM TABLE t;
 - `SHOW CREATE TABLE` renders comments, covering-index `INCLUDE`, and foreign keys.
   `SHOW COLUMNS` does not show comments.
 - Node-level statements (`SHOW VARIABLES`, `SHOW ENGINE STATS`,
-  `SHOW SLOW QUERIES`, `SHOW QUERIES`, `SHOW CONNECTIONS`,
-  `SHOW CLUSTER SETTINGS`) need no database. Most accept `LIKE '...'`.
+  `SHOW SLOW QUERIES`, `SHOW QUERIES`, `SHOW CONNECTIONS`, `SHOW TRANSACTIONS`,
+  `SHOW CLUSTER SETTINGS`, `SHOW PARTITIONS`) need no database. Most accept
+  `LIKE '...'`. They belong to operations work, not application SQL.
+- `CANCEL QUERY @id` and `KILL TRANSACTION @id` take the id as a bound string
+  parameter. Another value type fails with `CADB0400`.
 
 ## Drop an index
 
@@ -524,15 +621,21 @@ COMMENT ON TABLE t IS 'text';
 COMMENT ON COLUMN t.col IS 'text';
 COMMENT ON INDEX t.idx IS 'text';
 COMMENT ON SEQUENCE s IS 'text';
+COMMENT ON VIEW v IS 'text';
+COMMENT ON MATERIALIZED VIEW mv IS 'text';
 COMMENT ON COLUMN t.col IS NULL;               -- removes the comment
 ```
 
 - Inline form in DDL: `COMMENT 'text'`, with no `=`.
 - `CREATE DATABASE` has no inline comment. Use `COMMENT ON DATABASE`.
 - No `COMMENT ON` for a primary-key index, a constraint, a branch, or a function.
-- `COMMENT ON COLUMN` and `COMMENT ON INDEX` need a `table.name` target.
+- `COMMENT ON COLUMN` and `COMMENT ON INDEX` need a `table.name` target. A bare
+  name fails with `CADB0400`.
+- `COMMENT ON VIEW` and `COMMENT ON MATERIALIZED VIEW` need `ALTER` on the object.
+  `COMMENT ON VIEW` on a materialized view fails with `CADB0523`.
+  `SHOW VIEWS` and `SHOW MATERIALIZED VIEWS` show the comment.
 - `IS ''` keeps an empty comment. `IS NULL` removes it.
-- The limit is 65,535 characters (`CADB0511`).
+- The limit is 65,535 UTF-16 code units (`CADB0511`). The error names the object.
 
 ## Prepared statements
 
@@ -572,20 +675,38 @@ Errors: `CADB0520` `UnknownPreparedStatement` (HTTP 404): prepare again and
 replay once. `CADB0521` `PreparedStatementLimitExceeded` (HTTP 429): close
 unused handles.
 
+## Statement limits
+
+| Setting | Default | Past the limit |
+| --- | ---: | --- |
+| `max_statement_bytes` | 8 MiB | `CADB0557`. Bind large values as parameters. |
+| `max_tables_per_statement` | 64 | `CADB0564`. Counts the tables of subqueries and view bodies too. |
+| `max_table_function_rows` | 5,000,000 | `CADB0561`. Rows from one read of a function in `FROM`. |
+| `statement_timeout_ms` | 0 (off) | `CADB0562`. An autocommit statement rolls back. An explicit transaction becomes rollback-only. |
+
+- These are runtime settings that an operator changes, not per-request options. `0`
+  turns off `max_table_function_rows` and `statement_timeout_ms`.
+- The timeout covers reads and writes, also the load of CTAS. A commit, and schema
+  DDL such as an index backfill, can run past it.
+- A statement deeper than 1,000 parse levels, or one with more than 64 nested set
+  operations, fails with `CADB0413`. See "Expansion limit" in
+  [ctes-and-lateral.md](ctes-and-lateral.md) for `WITH`.
+
 ## Error codes in this skill's scope
 
 | Code | Name | Typical cause |
 | --- | --- | --- |
 | `CADB0010` | `DatabaseDoesntExist` | Unknown database, or no grant on it. |
 | `CADB0011` | `TableDoesntExist` | Unknown table. |
-| `CADB0302` | `ValueTooLong` | Value exceeds `STRING(N)` or `BYTES(N)`. |
+| `CADB0302` | `ValueTooLong` | A write exceeds a `STRING(N)` or `BYTES(N)` column. An explicit `CAST(x AS STRING(N))` cuts the value instead. |
 | `CADB0303` | `CheckConstraintViolation` | A type error while an existing `CHECK` runs rejects the write. A new `CHECK` with a known type error fails at definition. |
-| `CADB0400` | `InvalidInput` | Bad shape: CTAS projection, `INSERT ... SELECT` count, bad cast, bad regex, `RETURNING` aggregate. A comparison across types with no rule. No common type in `CASE`, `COALESCE`, `IFNULL`, `IF`, or a set operation. A window call in a bad clause. A wrong argument count. A non-boolean `WHERE`, `HAVING`, or `JOIN ON`. A constant division by zero. A negative `LIMIT` or `OFFSET`. An ambiguous `ORDER BY` name. A bad `LIKE` escape. A lone surrogate half in a string parameter. Malformed JSON on a SQL endpoint. In `UPDATE ... FROM`, a target row that matches several source rows. In a joined write, an ambiguous bare column, a bare `RETURNING *`, or a source column in `RETURNING`. An interval overflow. An infinite angle, or an inverse sine or cosine input outside `[-1, 1]`. |
+| `CADB0400` | `InvalidInput` | Bad shape: CTAS projection, `INSERT ... SELECT` count, bad cast, bad regex, `RETURNING` aggregate. A comparison across types with no rule. No common type in `CASE`, `COALESCE`, `IFNULL`, `IF`, `GREATEST`, `LEAST`, `ARRAY[...]`, or a set operation. A window call in a bad clause. A wrong argument count. A non-boolean `WHERE`, `HAVING`, or `JOIN ON`. A constant division by zero. A negative `LIMIT` or `OFFSET`. An ambiguous `ORDER BY` name. A bad `LIKE` escape. A lone surrogate half in a string parameter. Malformed JSON on a SQL endpoint. In `UPDATE ... FROM`, a target row that matches several source rows. In a joined write, an ambiguous bare column, a bare `RETURNING *`, or a source column in `RETURNING`. An interval overflow. An infinite angle, or an inverse sine or cosine input outside `[-1, 1]`. `DEFAULT` inside a larger expression. An unknown time zone or a numeric offset. A bad cast length such as `STRING(0)`. A PostgreSQL type name such as `float8`. |
 | `CADB0401` | `UnknownType` | A known invalid assignment, refused before any row is read. |
 | `CADB0403` | `DuplicateColumn` | A repeated column in `UPDATE ... SET`, an `INSERT` target list, or `ON CONFLICT DO UPDATE`. |
 | `CADB0404` | `UnknownColumn` | Unknown column name. |
-| `CADB0406` | `SqlSyntaxError` | The parser cannot parse the text. Also an unknown character, a non-SQL white space, a second statement in one request, or a chain such as `a = b = c`. The message gives the line and column. |
-| `CADB0407` | `InvalidAstStmt` | An unknown function, refused before any row is read. |
+| `CADB0406` | `SqlSyntaxError` | The parser cannot parse the text. Also an unknown character, a non-SQL white space, a second statement in one request, a chain such as `a = b = c`, `COUNT(DISTINCT x)`, or a write inside a CTE. The message gives the line and column. |
+| `CADB0407` | `InvalidAstStmt` | An unknown function, refused before any row is read, also in a grouped query. |
+| `CADB0409` | `InvalidAsOfSystemTime` | A bad `AS OF SYSTEM TIME` value, a historical `SELECT` in an explicit transaction, or the clause on a subquery, a CTE, a set operand, or any subquery of a write. |
 | `CADB0413` | `StatementTooDeeplyNested` | Parse tree deeper than 1,000 levels, more than 64 nested set operations, or a `WITH` clause whose expansion copies more than 250,000 parse nodes. |
 | `CADB0417` | `NumericValueOutOfRange` | `NUMERIC` overflow. |
 | `CADB0418` | `InvalidJsonText` | Text is not a valid `jsonb` document. |
@@ -594,27 +715,35 @@ unused handles.
 | `CADB0421` | `FloatValueOutOfRange` | Float overflow or underflow from finite values. |
 | `CADB0422` | `JsonbValueTooLarge` | A built `jsonb` aggregate exceeds 268,435,455 bytes. |
 | `CADB0506` | `TransactionMutationLimitExceeded` | More than 20,000 mutations by default. |
-| `CADB0511` | `CommentTooLong` | Comment over 65,535 characters. |
+| `CADB0511` | `CommentTooLong` | Comment over 65,535 UTF-16 code units. |
 | `CADB0520` | `UnknownPreparedStatement` | Handle expired or unknown on this node. |
 | `CADB0521` | `PreparedStatementLimitExceeded` | Prepared-statement cap or budget reached. |
 | `CADB0523` | `ViewDoesntExist` | Unknown view or materialized view. |
-| `CADB0525` | `ViewNotUpdatable` | DML or `TRUNCATE` on a view or materialized view. |
+| `CADB0525` | `ViewNotUpdatable` | DML on a view that cannot be written through, or on a materialized view. `TRUNCATE` on any view. The message names the rule. |
+| `CADB0526` | `ViewColumnNotUpdatable` | A write through a view targets a computed column. |
+| `CADB0527` | `ViewCheckOptionViolated` | A row written through a view `WITH CHECK OPTION` is not a row of the view, or its condition is `NULL`. |
 | `CADB0528` | `ViewRecursionDetected` | View dependency cycle. |
 | `CADB0529` | `CannotChangeViewShape` | `CREATE OR REPLACE VIEW` changed existing columns. |
-| `CADB0530` | `DependentObjectsExist` | Drop or truncate blocked by a view or foreign key. |
+| `CADB0530` | `DependentObjectsExist` | Drop or truncate blocked by a view, a foreign key, or a `CHECK` constraint. |
 | `CADB0531` | `MaterializedViewNotPopulated` | Read of a `WITH NO DATA` materialized view. |
 | `CADB0532` | `RefreshAlreadyInProgress` | A second concurrent refresh. |
-| `CADB0533` | `FeatureNotSupported` | Parsed but unimplemented: `REFRESH ... CONCURRENTLY`, `FULL JOIN`, `FOR SHARE`, a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`, or a grouped select list, or a set-returning function in the select list. |
+| `CADB0533` | `FeatureNotSupported` | Parsed but unimplemented: `REFRESH ... CONCURRENTLY`, `FULL JOIN`, `FOR SHARE`, a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`, or a grouped select list, or a set-returning function in the select list. `SET col = DEFAULT` for a sequence default. `ON CONFLICT`, `UPSERT`, or a joined write on a view. |
 | `CADB0534` | `ConcurrentSchemaChange` | Lost a schema race. Retryable. |
 | `CADB0537` | `SnapshotPrecedesContentsGeneration` | `AS OF SYSTEM TIME` before the last `TRUNCATE`. |
-| `CADB0538` | `StatementNotAllowedInTransaction` | `TRUNCATE` inside an explicit transaction. |
-| `CADB0547` | `SequenceCallNotAllowedHere` | Sequence call in `RETURNING`, in a nested `SELECT` without `FROM`, or in a filtered one. |
+| `CADB0538` | `StatementNotAllowedInTransaction` | A schema statement that needs autocommit, sent in an explicit transaction: `TRUNCATE`, `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`. |
+| `CADB0547` | `SequenceCallNotAllowedHere` | Sequence call in `RETURNING`, in a nested `SELECT` without `FROM`, in a filtered one, or inside a `setval` argument. |
 | `CADB0550` | `ReturningResultTooLarge` | `RETURNING` rows exceed one gRPC reply (4 MiB). |
 | `CADB0555` | `LockNotAvailable` | `SELECT ... FOR UPDATE NOWAIT` met a held row. |
 | `CADB0556` | `ResultSetTooLarge` | A buffered result passed `max_buffered_result_rows` or `max_buffered_result_bytes`. Stream or page it. |
 | `CADB0557` | `StatementTooLarge` | Inline SQL over `max_statement_bytes` (default 8 MiB). Bind large values as parameters. |
 | `CADB0559` | `JsonbValueCorrupt` | A stored `jsonb` cell does not decode. |
 | `CADB0560` | `RecursiveQueryLimitExceeded` | A recursive CTE passed `max_recursive_cte_iterations` (default 10,000 steps) or `max_recursive_cte_rows` (default 10,000,000 rows). HTTP 400. Add a stop condition. |
+| `CADB0561` | `TableFunctionRowLimitExceeded` | One read of a function in `FROM` passed `max_table_function_rows` (default 5,000,000). Narrow the arguments. |
+| `CADB0562` | `StatementTimeout` | The statement ran past `statement_timeout_ms`. An explicit transaction becomes rollback-only. |
+| `CADB0563` | `ViewComplexityLimitExceeded` | A view definition or the view expansion of a statement passed a view limit. The message names the setting. |
+| `CADB0564` | `TooManyTablesInStatement` | The statement reads more than `max_tables_per_statement` tables (default 64), with subqueries and view bodies. |
 | `CADB0847` | `SnapshotTooOld` | Retention removed history that a snapshot read needs. HTTP 409. Choose a newer timestamp or begin a new transaction; do not retry the same snapshot. |
+| `CADB0849` | `ReadOnlyTransaction` | A write, CTAS, DDL, `COMMENT ON`, `REFRESH`, `nextval()`, or `setval()` in a read-only transaction. The transaction aborts. |
+| `CADB0850` | `SnapshotPrecedesBranchFork` | An `AS OF SYSTEM TIME` snapshot before a branch's fork. Query the source database. |
 
 Full list: https://camusdb.github.io/docs/error-codes.

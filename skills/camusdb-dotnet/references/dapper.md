@@ -18,8 +18,13 @@ await using CamusConnection connection = new(
 await connection.OpenAsync();
 ```
 
-`Register()` adds the type handler for `CamusObjectIdValue`.
-It also adds handlers for `JsonDocument`, `JsonElement`, `JsonNode`, `JsonObject`, and `JsonArray`, which bind and read as `JSONB`.
+`Register()` adds these type handlers:
+
+| .NET type | Column type |
+| --- | --- |
+| `CamusObjectIdValue` | `OID` |
+| `TimeSpan`, `CamusInterval` | `INTERVAL` |
+| `JsonDocument`, `JsonElement`, `JsonNode`, `JsonObject`, `JsonArray` | `JSONB` |
 
 ## Queries and writes
 
@@ -44,6 +49,9 @@ long count = await connection.ExecuteScalarAsync<long>("SELECT COUNT(*) FROM rob
 | `CamusValue.Array<T>(IEnumerable<T>?)` / `CamusValue.Array<T>(values, ColumnType elementType)` | Bind one native `ARRAY(T)`. Keeps the element type for empty arrays. |
 | `CamusValue.Vector(ReadOnlySpan<float>)` | Pack a vector for a `BYTES` column. |
 
+Dapper types a plain parameter by its .NET type. A `string` object id, a `Guid` for a `UUID` column, and a `decimal`
+for a `NUMERIC` column work. Use a `CamusValue` helper to choose the column type.
+
 `new CamusValue(ColumnType.X, value)` binds any column type.
 `DynamicParameters` accepts `CamusValue` too: `parameters.Add("id", CamusValue.Id(robotId));`.
 
@@ -53,7 +61,9 @@ long count = await connection.ExecuteScalarAsync<long>("SELECT COUNT(*) FROM rob
 - For one native array value, write `= ANY(@years)` and pass `CamusValue.Array(new long[] { 1977, 1984 })`.
 - `CamusDapper.RegisterArrayTypeHandler<long>()` makes `long[]` bind as one `ARRAY(INT64)` and read back into `long[]`.
 - `CamusDapper.RegisterArrayTypeHandlers()` registers `long`, `int`, `double`, `bool`, `string`, and `Guid` arrays.
-- After you register a handler for a type, `IN @values` no longer expands that type. Use `= ANY(@values)`.
+- After you register a handler for a type, `IN @values` no longer expands that type, and it fails with the syntax error `CADB0406`. Use `= ANY(@values)`.
+- `RegisterArrayTypeHandlers()` includes `string`. So `IN @names` with a `string[]` fails after it.
+- Register the handlers at startup, before the first query. Dapper caches the binding of each SQL text, so a statement that ran before still expands.
 
 ## Object ids
 
@@ -64,7 +74,21 @@ CamusObjectIdValue id = CamusObjectIdGenerator.Generate();
 await connection.ExecuteAsync("INSERT INTO events (id, name) VALUES (@id, @name)", new { id, name = "opened" });
 ```
 
-If the model stores the id as `string`, wrap it with `CamusValue.Id(...)` for writes and filters.
+A model can also store the id as a `string`. The server converts a `string` parameter when it compares it with an
+`OID` column or writes it to one. Text that does not parse matches no row. Use `CamusValue.Id(...)` to state the type.
+
+## Intervals
+
+```csharp
+TimeSpan duration = await connection.ExecuteScalarAsync<TimeSpan>(
+    "SELECT CAST(@duration AS INTERVAL)",
+    new { duration = TimeSpan.FromHours(2) });
+```
+
+- After `Register()`, a `TimeSpan` or `CamusInterval` parameter is sent as ISO-8601 interval text.
+- The parameter arrives as a string. Cast it to `INTERVAL` in SQL. Otherwise `created_at + @duration` fails.
+- An interval result reads into either type. A `TimeSpan` cannot hold months, so a result with months throws `DataException`.
+  Use `CamusInterval` for calendar intervals.
 
 ## Transactions
 

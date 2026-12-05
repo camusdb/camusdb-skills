@@ -38,8 +38,11 @@ INSERT INTO t [(col, ...)] WITH name AS (query) SELECT ...;
 - A CTE hides a table or view with the same name. In its own body, and in an
   earlier definition, the name still reads the table.
 - An inner `WITH` can hide an outer CTE name. Two CTEs with one name in one clause
-  fail.
-- An index hint on a CTE reference is not supported.
+  fail with `CADB0400`.
+- An index hint on a CTE reference, such as `x@{FORCE_INDEX=...}`, fails with
+  `CADB0400`.
+- A CTE body cannot carry `AS OF SYSTEM TIME` (`CADB0409`). Put the clause once on
+  the outer query. It then applies to every CTE.
 - An unused definition is not checked. An unknown table in it raises no error.
 
 ### Where WITH works
@@ -52,7 +55,8 @@ INSERT INTO t [(col, ...)] WITH name AS (query) SELECT ...;
 
 Not supported:
 
-- A write inside a definition, such as `AS (DELETE ... RETURNING ...)`.
+- A write inside a definition, such as `AS (DELETE ... RETURNING ...)`. It is a
+  syntax error.
 - `SELECT ... FOR UPDATE` that reads a CTE.
 - A direct `WITH c AS (VALUES ...)` body. Write `AS (SELECT * FROM (VALUES ...) AS v)`.
 
@@ -79,8 +83,8 @@ Not supported:
 ### Expansion limit
 
 The expansion copies each referenced body. One `WITH` clause can copy at most
-250,000 parse nodes. A chain where each CTE reads the one before twice reaches the
-limit in about twenty steps. Excess fails with `CADB0413`. Shorten the chain or
+250,000 parse nodes. A chain of small CTEs where each reads the one before twice
+reaches the limit in about 13 steps. Excess fails with `CADB0413`. Shorten the chain or
 store an intermediate result. The 1,000-level depth limit also applies.
 
 ## WITH RECURSIVE
@@ -151,8 +155,9 @@ SELECT t.id, n FROM tasks AS t, generate_series(1, t.repetitions) AS n;
 - The comma, `CROSS JOIN`, `INNER JOIN`, and `LEFT JOIN` forms work.
 - `LEFT JOIN LATERAL (...) AS o ON true` keeps a left row whose lateral query
   returns no rows. The right columns are `NULL`.
-- `RIGHT JOIN LATERAL` is refused. `CROSS APPLY` and `OUTER APPLY` are not
-  supported.
+- `RIGHT JOIN LATERAL` fails with `CADB0400`. `CROSS APPLY` and `OUTER APPLY` are
+  syntax errors.
+- A `LATERAL` body cannot carry its own `AS OF SYSTEM TIME` (`CADB0409`).
 - A name resolves in the lateral query first, then in the left sources, then in
   the enclosing queries. A lateral source cannot read a source to its right. A
   second lateral source can read the first one.
@@ -163,6 +168,13 @@ SELECT t.id, n FROM tasks AS t, generate_series(1, t.repetitions) AS n;
   for `generate_series`, `jsonb_each(t.payload)` and the other `jsonb_*` table
   functions, and extension table functions. The function then runs for each left
   row. An argument without column references runs once.
+- The docs disagree on whether a table-function argument inside a subquery can
+  read a column of the outer query, as in
+  `EXISTS (SELECT 1 FROM generate_series(1, t.n) AS g WHERE g = 2)`. Test it before
+  you rely on it. The direct form `FROM t, generate_series(1, t.n)` works.
+- One read of a table function makes at most `max_table_function_rows` rows
+  (default 5,000,000), or the statement fails with `CADB0561`. Each left row
+  starts a new count.
 - The planner keeps the written join order and uses nested loops for lateral
   sources. `EXPLAIN` marks the join `lateral`.
 - Repeated left values can share a small result within the statement. A volatile

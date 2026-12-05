@@ -26,10 +26,12 @@ SELECT ... FROM t [WHERE ...] [ORDER BY ...] [LIMIT n [OFFSET m]]
 
 - `FOR NO KEY UPDATE` is a synonym of `FOR UPDATE`.
 - `OF t` must name the table in `FROM`, by name or alias.
-- `FOR SHARE` and `FOR KEY SHARE` fail with `CADB0533 FeatureNotSupported`.
+- `FOR SHARE` and `FOR KEY SHARE` are not supported. `FOR SHARE` fails with
+  `CADB0533 FeatureNotSupported`.
 - The clause is allowed only at the end of a top-level `SELECT` or the query of an
-  `EXPLAIN`. In a subquery, a derived table, a view body, `CREATE TABLE ... AS`, or
-  `INSERT ... SELECT` it is a syntax error.
+  `EXPLAIN`. It is refused in a nested query, such as a subquery or a view body,
+  and in a statement that stores its result, such as `CREATE TABLE ... AS` or
+  `INSERT ... SELECT`.
 - It needs `SELECT` and `UPDATE` privileges on the table.
 
 ## What is locked
@@ -42,25 +44,31 @@ lock is the exclusive row lock that an `UPDATE` takes.
 - A later `UPDATE`, `DELETE`, or `FOR UPDATE` of the row in your transaction does
   not wait.
 
-The statement scans, filters, sorts, then locks candidate rows in sort order. It
-reads each locked row again at its latest committed value and checks `WHERE` again.
-Then it applies `OFFSET` and `LIMIT`.
+The statement scans, filters, and sorts, then locks candidate rows in batches, in
+sort order. It reads each locked row again at its latest committed value and
+checks `WHERE` again. Then it applies `OFFSET` and `LIMIT`.
 
 - The returned values come from that second read, not from the scan.
 - A row that a concurrent commit deleted or moved out of `WHERE` is not returned.
   The next row takes its place in the `LIMIT`. Its lock stays until the end.
-- A concurrent change to a sorted column keeps the row in its old position.
+- It locks only the candidates that `LIMIT` and `OFFSET` need. Rows that
+  `OFFSET` skipped stay locked too.
+- A row that a concurrent change moved in the sort order can appear at its old
+  position, with its new value.
 
 ## When a row is held
 
 | Option | Result |
 | --- | --- |
-| None | `CADB0502 TransactionConflict`, as an `UPDATE` of the same row fails. Replay from `BEGIN`. |
+| None | The row-lock wait rules of a pessimistic write (wait-die). An older transaction, or one that holds no lock yet, waits up to `lock_wait_deadline_ms`, then gets `CADB0502`. A younger one that already holds a lock gets `CADB0502` at once. Replay from `BEGIN`. |
 | `NOWAIT` | `CADB0555 LockNotAvailable`. HTTP 409, gRPC `ABORTED`. Not in the automatic retry set. |
 | `SKIP LOCKED` | The row is left out. It does not count toward `LIMIT` or `OFFSET`. |
 
-A holder that is only finishing its commit is not a held lock. The statement waits
-a short time, then continues. Any failure ends the transaction.
+See `isolation-and-locking.md` for the full wait-die rules.
+
+A commit that is finishing replication is not a held lock. It has a separate
+wait budget, and the statement can wait for it even with `NOWAIT`. Any failure
+ends the transaction.
 
 ## Isolation levels and locking modes
 
@@ -71,10 +79,14 @@ a short time, then continues. Any failure ends the transaction.
 | Optimistic | `CADB0400` | `CADB0400` | `CADB0400` |
 | Read-only | `CADB0400` | `CADB0400` | `CADB0400` |
 
-At Serializable, a scan takes a shared lock over the range before the row locks. A
-full scan that covers a held row fails at that lock with `CADB0502`, also with
-`NOWAIT`. A lookup by key goes directly to the row locks. Two workers scanning one
-queue would each conflict with the other's range lock, so `SKIP LOCKED` is refused.
+A Read Committed read-only transaction refuses `FOR UPDATE` too.
+
+At Serializable, a range scan takes a shared lock over the range before the row
+locks. It can meet a predicate-lock conflict there. The scan can wait for that
+lock, also with `NOWAIT`. If it cannot wait, or its deadline expires, it fails
+with `CADB0502`. A lookup by key goes directly to the row locks. Two workers
+scanning one queue would each conflict with the other's range lock, so
+`SKIP LOCKED` is refused.
 
 ## Autocommit
 
@@ -88,14 +100,17 @@ For `SKIP LOCKED` in autocommit, send the request at Read Committed. On HTTP, se
 
 ## Refused shapes
 
-These fail with `CADB0400`, because their rows are not table rows:
+`FOR UPDATE` reads one table. These shapes fail with `CADB0400`, because their
+rows are not table rows:
 
-- `DISTINCT`, `GROUP BY`, `HAVING`, and aggregate functions.
-- Joins, views, derived tables, and table functions in `FROM`.
+- `DISTINCT`, `GROUP BY`, `HAVING`, aggregate functions, and window functions.
+- Joins, views, derived tables, CTEs, and table functions in `FROM`.
 - `UNION`, `INTERSECT`, and `EXCEPT`.
 - `AS OF SYSTEM TIME`.
 - A materialized view.
 - A `SELECT` without `FROM`.
+
+The statement needs the `SELECT` and `UPDATE` privileges on the table.
 
 Plain `EXPLAIN` of a locking read takes no lock. `EXPLAIN (ANALYZE)` runs it, and
 the returned rows stay locked until the transaction ends.
@@ -176,21 +191,25 @@ No matching unique index gives `CADB0400`. `DO UPDATE` must name a target.
 
 ## Upsert conflicts
 
-The statement locks every arbiter key first, then reads the keys. "Insert, then
-catch the duplicate" cannot work, because a duplicate-key error ends the transaction.
+The statement locks the conflicting keys first, then reads their latest
+committed values, also in optimistic mode. "Insert, then catch the duplicate"
+cannot work, because a duplicate-key error ends the transaction.
 
-| Case | Result |
-| --- | --- |
-| Two transactions upsert the same new key | The second meets the lock. It gets `CADB0502`, or `CADB0504` at the lock-wait deadline. Its replay finds the committed row. |
-| A plain `INSERT` of a key that an upsert locked | The insert waits, then gets a retryable error. |
-| An upsert of a key that an uncommitted plain `INSERT` wrote | The younger upsert gets `CADB0502`. |
-| A row committed after the transaction began | The lookup reads the latest committed state. The upsert updates it and never adds a second row. |
+- Concurrent upserts of the same key can return a retryable conflict
+  (`CADB0502` or `CADB0504`). The lock follows the row-lock wait rules in
+  `isolation-and-locking.md`. Replay the transaction. The replay finds the
+  committed row.
+- A row committed after the transaction began is still found. The lookup reads
+  the latest committed state, so the upsert updates it and never adds a second
+  row.
+- A duplicate on a unique index outside the target is `CADB0300`. It is not a
+  retryable result.
 
-This holds in both locking modes and at both isolation levels. An autocommit upsert
-is retried on these codes like any autocommit statement. `CADB0300` is not retried.
+This holds at both isolation levels. An autocommit upsert is retried on these
+codes like any autocommit statement. `CADB0300` is not retried.
 
 Docs:
 
 - https://camusdb.github.io/docs/sql-queries#for-update
 - https://camusdb.github.io/docs/sql-writes#on-conflict
-- https://camusdb.github.io/docs/serializable-transactions
+- https://camusdb.github.io/docs/serializable-transactions#row-lock-waits

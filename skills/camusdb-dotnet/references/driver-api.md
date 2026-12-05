@@ -1,7 +1,7 @@
 # CamusDB.Client driver API
 
-Read this file when you configure a connection string, tune routing or prepared statements, or need an exact method name.
-Source docs: https://camusdb.github.io/docs/dotnet-driver and https://camusdb.github.io/docs/prepared-statements
+Read this file when you configure a connection string, tune routing or prepared statements, write a retry loop, or need an exact method name.
+Source docs: https://camusdb.github.io/docs/dotnet-driver, https://camusdb.github.io/docs/prepared-statements, https://camusdb.github.io/docs/serializable-retries, and https://camusdb.github.io/docs/sql-routing-advice
 
 ## Contents
 
@@ -43,7 +43,7 @@ Quote a value with `'` or `"` when it contains `;`, `=`, or edge spaces.
 | `IsolationLevel` | server (`Serializable`) | `Serializable` or `ReadCommitted`. |
 | `TransactionMode` | `ReadWrite` | `ReadWrite` or `ReadOnly`. |
 | `Locking` | server (`Pessimistic`) | `Pessimistic` or `Optimistic`. |
-| `ChannelPoolSize` | `2` | gRPC only. `BatchExecute` streams per endpoint. |
+| `ChannelPoolSize` | `8` | gRPC only. `BatchExecute` streams per endpoint. |
 | `CoalescingThreshold` | `10` | gRPC only. `1` disables coalescing. |
 | `CoalescingDelay` | `0` | gRPC only. Milliseconds the pump waits after a multi-operation drain. `0` turns the wait off. |
 | `RequestFrames` | `true` | gRPC only. Packs waiting operations into stream frames. Also gates pipelined transactions. |
@@ -77,7 +77,8 @@ Endpoint=http://a:5095,http://b:5095,http://c:5095;Database=app;RoutingMode=Lear
 - `Auto` negotiates only when `RoutingNodes` names at least two distinct endpoints. `Learned` needs one mapping.
 - The driver only dials addresses listed in both `RoutingNodes` and `Endpoint`.
 - Routes are learned per database, exact SQL text, and statement kind. Parameterized SQL benefits most.
-- Advice covers simple single-table statements. Joins, views, DDL, `SHOW`, cache-hinted queries, and key-range sharded deployments get no advice.
+- Advice covers statements on one base table whose key spaces are on one partition. Every hash-routed table qualifies. A key-range table qualifies until its first split.
+- Joins, subqueries, views, time-travel reads, branch databases, cache-hinted queries, and split key-range tables get a `clear` advice. Statements with no table, such as `SHOW TABLES`, get none.
 - `CamusCommand.LastRoutingAdvice` exposes the last advice for diagnostics.
 - With routing on, `BeginTransactionAsync()` can defer `BEGIN` to the first statement's endpoint. Set `CamusTransactionOptions.Affinity` to the exact SQL text of a hotter later statement to choose its endpoint.
 - A transaction stays pinned to the endpoint where it started.
@@ -109,7 +110,7 @@ CamusConnectionStringBuilder builder = new(
 | --- | --- |
 | `new CamusConnection(CamusConnectionStringBuilder)` | Constructor. |
 | `new CamusConnection()` | No connection string yet. Set `ConnectionString` once before use. |
-| `OpenAsync()` / `Open()` | Opens. Creates no database. |
+| `OpenAsync()` / `Open()` | Opens. Does not contact the server and creates no database. The connection string still needs `Database`, also for a connection that only creates or drops databases. |
 | `ChangeDatabase(string)` | Changes the target database. |
 | `CreateCamusCommand(string sql)` | General SQL command. |
 | `CreateSelectCommand(string sql)` | Query command. |
@@ -177,6 +178,7 @@ On gRPC, a buffered `RETURNING` reply over the message limit fails with `CADB055
 Execution notes:
 
 - `INSERT`, `UPSERT`, `UPDATE`, and `DELETE` route as writes on every execute method. `UPSERT` has routed this way since 0.16.7.
+- The driver finds the main statement after a `WITH` clause. `WITH ... UPDATE ... RETURNING` runs as a write that returns rows, and `WITH` statements can be prepared.
 - `CreateInsertCommand` has no upsert form. Use SQL.
 - On gRPC, `ExecuteStreamReaderAsync()` uses the `ExecuteQuery` RPC on its own call. Rows arrive one message at a time.
 - That gRPC path always runs the statement inline, also after `Prepare`.
@@ -206,7 +208,9 @@ Execution notes:
 
 Static presets: `CamusTransactionOptions.Default`, `CamusTransactionOptions.Optimistic`, `CamusTransactionOptions.Snapshot` (serializable read-only).
 
-`CamusTransaction` members: `CommitAsync()`, `RollbackAsync()`, `CreatePipeline()`, `IsStarted`, `TxnIdPT`, `TxnIdCounter`, `TransactionId`, `Options`.
+`CamusTransaction` members: `CommitAsync()`, `RollbackAsync()`, `CreatePipeline()`, `IsStarted`, `TxnIdPT`, `TxnIdCounter`, `TransactionId`, `CommitTimestamp`, `Options`.
+`CommitTimestamp` is the HLC commit timestamp after a commit. It is `null` before the commit, after a rollback or a failed commit, and for a transaction that wrote nothing.
+Two transactions that write the same row are in commit-timestamp order. With the default pessimistic locking, a transaction that read another's write can still get a lower timestamp.
 A deferred transaction has zero ids until it starts.
 Disposing a transaction before a commit or a rollback rolls it back. A deferred transaction that ran no statement sends nothing.
 
@@ -224,15 +228,19 @@ Retry codes:
 | `CADB0824` | `TransactionRollbackOnly` | The transaction is aborted. Roll back and start a new transaction. |
 | `CADB0847` | `SnapshotTooOld` | Retention removed history that a snapshot read needs. Do not retry the same snapshot. Use a newer `AS OF SYSTEM TIME`, or begin a new transaction. |
 | `CADB0400` | `InvalidInput` | Message "Unknown transaction": a statement already failed and the server rolled back. Do not retry the statement. |
+| `CADB0849` | `ReadOnlyTransaction` | A write, DDL, `nextval()`, or `setval()` in a read-only transaction. It aborts the transaction. Use a read-write transaction. |
+| `CADB0562` | `StatementTimeout` | The statement ran past `statement_timeout_ms` (off by default). Autocommit rolls back. In an explicit transaction, roll back before you retry. |
 
 `SerializableRetryHelper` API:
 
 - `IsRetryable(CamusException)` and `IsRetryable(Exception?)` (walks inner exceptions).
 - `ExecuteAutocommitAsync(Func<CancellationToken, Task>, int maxAttempts = 5, CancellationToken = default)`.
-- `ExecuteAutocommitAsync<T>(Func<CancellationToken, Task<T>>, int maxAttempts = 5, CancellationToken = default)`.
+- `ExecuteAutocommitAsync<T>(Func<CancellationToken, Task<T>>, int maxAttempts = 5, CancellationToken = default)`. Returns the value of the attempt that succeeded.
+- Backoff: 20 ms before the first retry, then 40, 80, 160, and 320 ms, capped at 400 ms, with 25 percent jitter. Before 0.19.10, the first wait was 40 ms.
 
 `IsRetryable` returns false for `CADB0509`. In source it also matches the message markers `MustRetry`, `AlreadyLocked`, and `commit returned Aborted`.
 `CommitAsync()` and `RollbackAsync()` re-issue on `CADB0509` up to 10 times, from 50 ms doubling to about 3.2 s. After that, the code reaches you.
+An autocommit statement has no handle to finalize again. If an autocommit write returns `CADB0509`, check whether it was applied before you send it again.
 
 `CamusException` derives from `DbException`. Switch on its `Code` property, not on the message.
 The client raises `CADB0001` (`CamusClientErrorCodes.EndpointUnreachable`) when the request never reached a server.
@@ -253,7 +261,7 @@ for (int attempt = 1; ; attempt++)
     {
         await tx.RollbackAsync();
         if (attempt >= 5) throw;
-        await Task.Delay(20 * (1 << attempt));
+        await Task.Delay(Math.Min(20 * (1 << (attempt - 1)), 400));
     }
     catch
     {
@@ -266,6 +274,7 @@ for (int attempt = 1; ; attempt++)
 Keep the catch blocks at this level. Do not catch a statement error inside the body and go on.
 Any failed statement aborts the transaction, so the loop must see the original exception.
 `RollbackAsync()` is safe after a failed statement or a failed commit. It succeeds and does nothing.
+In the current release, a statement that fails to parse (`CADB0406`) does not abort the transaction. Treat it like any other failure: roll back.
 
 ## Pipelined transactions
 
@@ -299,12 +308,12 @@ await pipeline.CommitAsync(); // commits only if every statement of the transact
 - The driver auto-prepares a statement after `AutoPrepareMinUsages` executions (default 2).
 - It keeps up to `MaxAutoPrepare` statements (default 128). `MaxAutoPrepare=0` turns it off.
 - Call `PrepareAsync()` for a statement you know is hot. Then reuse the command with `Parameters.Clear()`.
-- Preparable: `SELECT`, `INSERT`, `UPSERT`, `UPDATE`, `DELETE`, `SHOW`, and a query that starts with a parenthesis. Other statements run inline.
+- Preparable: DML and queries, such as `SELECT`, `INSERT`, `UPSERT`, `UPDATE`, `DELETE`, `SHOW`, a `WITH` statement, and a query that starts with a parenthesis. Other statements run inline.
 - The driver re-prepares and replays once on `CADB0520` (`UnknownPreparedStatement`).
 - Behavior is unchanged: transaction, isolation, locks, affected rows, and result cache stay the same.
 - REST handles live on one node for one principal. gRPC handles live on one `BatchExecute` stream.
 - CamusDB never replicates a handle. Behind a load balancer, the driver prepares each statement once on each node it reaches.
-- A repeated `@name` binds one value. A parameter that matches no placeholder is an error, and so is a placeholder with no parameter. Neither becomes `NULL`.
+- A repeated `@name` binds one value. A placeholder with no parameter is an error; it does not become `NULL`. A parameter that matches no placeholder is ignored, so a misspelled name fails through its placeholder.
 - Preparing checks no privileges. The server checks them at each execution, as for an inline statement.
 
 ## Query result cache

@@ -34,6 +34,12 @@ DROP TRIGGER name ON table;
   dollar-quoted C# for an inline trigger.
 - `SHOW TRIGGERS` lists both forms, with timing, events, form, owner, and
   source hash where it applies.
+- `SHOW FUNCTIONS` has a `state` column with the compile state on this node:
+  `not compiled`, `compiled`, or `failed:` with a reason.
+- A function name cannot be a built-in name, or the name of a function of an
+  extension that the node loads, even if the database does not install it.
+  A name in use returns `CADB0842`.
+- A call needs a grant in the database.
 
 ## Types
 
@@ -77,6 +83,10 @@ Refused in functions and triggers:
 - Some allocation, formatting, and deeply nested type shapes.
 - A deferred LINQ chain kept in a local. Call `ToList` or `ToArray` first.
 - A regex call with no match timeout.
+- A custom sort comparison, such as `List<T>.Sort((a, b) => ...)` or
+  `Comparer<T>.Create(...)`. Sort with `OrderBy` and a key, or use a built-in
+  comparer such as `StringComparer.Ordinal`. A stored function or trigger that
+  uses one returns `CADB0845` until you replace its body.
 
 Refused in functions only:
 
@@ -122,7 +132,8 @@ Context.New!.Set("Timing", "x");
 Row rules:
 
 - Change `NEW` only in `BEFORE INSERT` or `BEFORE UPDATE`.
-- `OLD` is read-only. Rows in an `AFTER` trigger are read-only.
+- `OLD` is read-only. A change to `NEW` in an `AFTER` trigger returns `CADB0818`
+  when the trigger fires.
 
 ## SQL text in a trigger
 
@@ -139,6 +150,9 @@ await Sql.Set("note", NEW!.note)
   `CADB0839`.
 - The SQL runs with the trigger owner's privileges. Text joined from untrusted
   values would expose those rights.
+- In this SQL, `current_user()` returns the owner, not the writer. To record the
+  writer in an audit row, the writer's statement sets a column to
+  `current_user()`, and the trigger copies it from `NEW`.
 
 ## Trigger recompilation and ownership
 
@@ -174,17 +188,39 @@ Each function call and each trigger fire runs under these budgets:
 | Concurrent compiles on one node | 2 | `inline_function_compile_concurrency` |
 | Inline functions per database | 256 | `max_inline_functions_per_database` |
 
-- A runtime budget overrun fails the statement with `CADB0840`.
-- Recursion is checked against the free stack space.
+- A runtime budget overrun fails the statement with `CADB0840`. The message
+  names the setting.
+- Recursion that is too deep for the stack also returns `CADB0840`.
 - The checks run between framework calls. One framework call can finish before
   CamusDB finds the overrun.
+- A budget error skips pending `finally` blocks in the body.
 - In a trigger, time and memory spent in nested SQL do not count against the
   C# budget. SQL resource limits and the transaction mutation limit still apply.
-- `CANCEL QUERY` does not stop a running inline function.
+- `CANCEL QUERY` does not stop a running inline call. Its budget stops it.
+- A statement that calls a function on each row of a large table can run long,
+  even when each call is in budget. Bound it with the runtime cluster setting
+  `statement_timeout_ms`. Over it, the statement returns `CADB0562`.
+
+## Compile rate limit
+
+Each `CREATE [OR REPLACE] FUNCTION` and each `CREATE TRIGGER ... LANGUAGE csharp`
+compiles C# on the node. `max_inline_definitions_per_user_per_minute` (default
+`60`) limits how many of these statements one user can run in a minute. The
+next one returns `CADB0848` (HTTP 429), and the message says when to retry.
+
+- A user can run that many at once, then one statement each `60 / value` seconds.
+- A statement counts when it reaches the compiler, also if the body does not
+  compile. A statement that fails earlier, for example for a missing privilege,
+  does not count. Functions and triggers share one count.
+- The limit does not apply to superusers, or to any user when authentication is off.
+- Each node counts separately. A change of schema leader starts a new count.
+- It is a runtime cluster setting. `0` or less turns it off.
+- To load a dump with many functions, load it as a superuser, or raise the
+  setting during the load.
 
 ## Settings
 
-All keys need a restart.
+All keys need a restart, except `max_inline_definitions_per_user_per_minute`.
 
 | Key | Default | Scope | Notes |
 | --- | --- | --- | --- |
@@ -197,6 +233,7 @@ All keys need a restart.
 | `inline_function_compile_timeout_ms` | `10000` | node | Must be positive. |
 | `inline_function_compile_concurrency` | `2` | node | Must be positive. |
 | `max_inline_functions_per_database` | `256` | cluster | Zero or less turns it off. |
+| `max_inline_definitions_per_user_per_minute` | `60` | cluster | Runtime (`SET CLUSTER SETTING`). Non-superuser inline definitions per user per minute on a node. Over it: `CADB0848`. Zero or less turns it off. |
 
 Use the same cluster-scope values on every node.
 

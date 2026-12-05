@@ -1,6 +1,6 @@
 ---
 name: camusdb-dotnet
-description: Writes and reviews .NET (C#) code that talks to CamusDB through the CamusDB.Client ADO.NET driver, the CamusDB.Dapper adapter, the CamusDB.EntityFrameworkCore provider, or CamusDB.OpenTelemetry. Use when code references CamusConnection, CamusCommand, CamusConnectionStringBuilder, CamusDataSource, CamusTransaction, CamusPipeline, SerializableRetryHelper, ColumnType, CamusValue, CamusDapper, UseCamusDB, EnableRetryOnFailure, IsVector, or CADB error codes such as CADB0824, or when a user asks how to connect a .NET, ASP.NET, Dapper, or EF Core app to CamusDB. Covers connection strings, parameters, type mapping (OID, UUID, NUMERIC, JSONB, DATETIME, INTERVAL, BYTES, ARRAY), transactions, failed statements, serializable retries, pipelines, endpoint pools and learned routing, prepared statements, streaming readers, telemetry, migrations, and primary-key choice.
+description: Writes and reviews .NET (C#) code that talks to CamusDB through the CamusDB.Client ADO.NET driver, the CamusDB.Dapper adapter, the CamusDB.EntityFrameworkCore provider, or CamusDB.OpenTelemetry. Use when code references CamusConnection, CamusCommand, CamusConnectionStringBuilder, CamusDataSource, CamusTransaction, CommitTimestamp, CamusPipeline, SerializableRetryHelper, ColumnType, CamusValue, CamusInterval, CamusDapper, UseCamusDB, EnableRetryOnFailure, IsVector, or CADB error codes such as CADB0824 or CADB0849, or when a user asks how to connect a .NET, ASP.NET, Dapper, or EF Core app to CamusDB. Covers connection strings, parameters, type mapping (OID, UUID, NUMERIC, JSONB, DATETIME, INTERVAL, BYTES, ARRAY), transactions, failed statements, serializable retries, pipelines, endpoint pools and learned routing, prepared statements, streaming readers, telemetry, migrations, and primary-key choice.
 ---
 
 # CamusDB for .NET
@@ -14,7 +14,7 @@ It covers four NuGet packages. The first three share one connection string forma
 | --- | --- | --- |
 | `CamusDB.Client` | ADO.NET driver: full SQL control | `net8.0`, `net9.0`, `net10.0` |
 | `CamusDB.Dapper` | Dapper mapping over `CamusConnection` | `net8.0`, `net9.0`, `net10.0` |
-| `CamusDB.EntityFrameworkCore` | EF Core 10 provider, LINQ, migrations | `net10.0` |
+| `CamusDB.EntityFrameworkCore` | EF Core provider, LINQ, migrations | `net10.0` (EF Core 10), `net11.0` (EF Core 11) |
 | `CamusDB.OpenTelemetry` | Optional `AddCamusDBInstrumentation()` for traces and metrics | `net8.0`, `net9.0`, `net10.0` |
 
 ## Workflow
@@ -116,7 +116,8 @@ while (await reader.ReadAsync())
 - The streaming reader cannot replay a serializable conflict after rows arrive. Use the buffered reader when automatic retry matters more.
 - On gRPC, `CommandTimeout` bounds each wait for the next row of a stream, not the whole read.
 - `DATETIME` values come back with `DateTimeKind.Utc`.
-- An `INTERVAL` result comes back as an ISO-8601 string, such as `P1Y2M3DT4H5M6.5S`. A column cannot hold an interval.
+- An `INTERVAL` result is ISO-8601 text, such as `P1Y2M3DT4H5M6.5S`. Read it with `GetInterval()` (`CamusInterval`), or with `GetTimeSpan()` when it has no months.
+  Bind a `TimeSpan` or `CamusInterval`, and write `CAST(@p AS INTERVAL)` in SQL. A column cannot hold an interval.
 
 ## JSONB
 
@@ -173,9 +174,11 @@ await SerializableRetryHelper.ExecuteAutocommitAsync(async ct =>
 
 - Set `command.Transaction = tx` on every command in the transaction.
 - Use `SerializableRetryHelper.IsRetryable(ex)` when you write your own loop.
-- The helper backoff is `min(20 ms * 2^attempt, 400 ms)` plus or minus 25 percent.
+- The helper waits 20 ms before the first retry, then doubles up to 400 ms, with 25 percent jitter. Before `CamusDB.Client` 0.19.10, it waited 40 ms first.
 - Keep side effects out of the retried body. It can run more than once.
-- Use `CamusTransactionOptions.Snapshot` for a consistent read-only view across statements.
+- If an autocommit write returns `CADB0509`, check whether it was applied before you send it again.
+- After `CommitAsync()`, `tx.CommitTimestamp` holds the HLC commit timestamp. It is `null` for a transaction that wrote nothing or did not commit.
+- Use `CamusTransactionOptions.Snapshot` for a consistent read-only view across statements. A write, `nextval()`, or `setval()` in it fails with `CADB0849` and aborts it.
 - `CADB0847` (`SnapshotTooOld`) means retention removed history that a snapshot read needs. Do not retry the same snapshot. Begin a new transaction.
 - Over gRPC, the driver carries causal tokens for you. Do not build or copy token fields.
 - Do not retry `CADB0506` (mutation limit). Split the work below 20,000 mutations.
@@ -192,6 +195,7 @@ Earlier writes of that transaction cannot commit.
 - A later statement or `CommitAsync()` on that transaction fails with `CADB0400` ("Unknown transaction").
 - `CADB0824` (`TransactionRollbackOnly`) is the engine code for this state. Treat both codes as "this transaction is gone".
 - `RollbackAsync()` after the failure is safe. It succeeds and does nothing.
+- In the current release, a statement that fails to parse (`CADB0406`) does not abort the transaction. Roll back after any error anyway.
 
 Do not catch a statement error in the body and continue.
 The commit then fails with `CADB0400`, which `IsRetryable` rejects, so a swallowed `CADB0502` is never replayed.
@@ -233,9 +237,10 @@ Robot robot = await connection.QuerySingleAsync<Robot>(
     new { id = CamusValue.Id("66f31f0a0c715b91d8c90311") });
 ```
 
-- Wrap OID strings with `CamusValue.Id(...)`, UUIDs with `CamusValue.Uuid(...)`, wide decimals with `CamusValue.Numeric("...")`.
+- A `string` object id, a `Guid`, and a `decimal` bind by .NET type. Use `CamusValue.Id(...)`, `CamusValue.Uuid(...)`, or `CamusValue.Numeric("...")` to state the type, and for decimals wider than `decimal`.
 - `IN @values` expands a list as usual. Use `CamusValue.Array(...)` with `= ANY(@values)` for one native array value.
-- `Register()` also binds and reads `JsonDocument`, `JsonElement`, `JsonNode`, `JsonObject`, and `JsonArray` as `JSONB`. Use `CamusValue.Jsonb("{...}")` for JSON text.
+- After `RegisterArrayTypeHandlers()`, `IN @values` with an array of a registered type (also `string[]`) fails with `CADB0406`.
+- `Register()` also binds and reads `JsonDocument`, `JsonElement`, `JsonNode`, `JsonObject`, and `JsonArray` as `JSONB`, and `TimeSpan` and `CamusInterval` as intervals. Use `CamusValue.Jsonb("{...}")` for JSON text.
 - Pass the `CamusTransaction` as `transaction: tx`.
 
 Read [references/dapper.md](references/dapper.md) for array handlers and object ids.
@@ -255,12 +260,12 @@ var options = new DbContextOptionsBuilder<AppDbContext>()
 ```
 
 - Register with `UseCamusDB(connectionString)` or `UseCamusDB(camusConnection)`.
+- On `net11.0`, reference EF Core 11.x packages. A 10.x reference can cause `NU1605`, and a major-version mismatch throws `InvalidOperationException`.
 - Map a string ObjectId key with `.HasColumnType("id").ValueGeneratedOnAdd()`. A plain `Guid` maps to native `UUID`.
-- `EnableRetryOnFailure()` retries `CADB0502`, `CADB0504`, and `CADB0505` only.
+- `EnableRetryOnFailure()` retries `CADB0502`, `CADB0504`, `CADB0505`, and transient errors marked in the message. It never replays `CADB0509`.
 - `EnsureCreatedAsync()` creates the database when it is missing, then the tables.
 - Migrations cannot change a column type in place, add or drop a primary key, or create computed columns.
-- `Union`, `Concat`, `Intersect`, and `Except` translate to `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT`.
-- String `+`, `string.Concat`, and interpolation of strings and integers translate to `||`.
+- Set operators, string members, `Math`, date parts, `TimeSpan` arithmetic, and a correlated `SelectMany` (`LATERAL`) translate. Check the tables in the reference.
 - `JsonDocument`, `JsonElement`, `JsonNode`, `JsonObject`, and `JsonArray` properties map to `JSONB`. `EF.Functions.JsonContains` and related helpers translate.
 - `IsVector(dimensions)` declares a `float[]` or `byte[]` embedding.
 - The provider has no LINQ API for `ON CONFLICT`, `UPSERT`, or `FOR UPDATE`. Send those as raw SQL.
@@ -298,7 +303,7 @@ For a composite key, put a well-spread column such as `tenant_id` first, then th
 - Pointing `Protocol=grpc` at the REST port. gRPC and REST listen on different ports.
 - Retrying only the failed statement after `CADB0502`. Replay the whole transaction from a new `BEGIN`.
 - Replaying the unit of work after `CADB0509`. Re-issue the same commit or rollback instead.
-- Binding an ObjectId as `ColumnType.String`. Use `ColumnType.Id`, or `CamusValue.Id(...)` in Dapper.
+- Binding an ObjectId as `ColumnType.String` in a filter. Text that does not parse matches no row, so a typo returns nothing instead of an error. Use `ColumnType.Id`.
 - Storing UUIDs in `STRING` columns. Use a native `UUID` column and `ColumnType.Uuid`.
 - Declaring a `Guid` EF property with `HasColumnType("id")`. ObjectIds are 12 bytes; use `string`.
 - Reading a wide `NUMERIC` into `decimal`. Read it with `GetString()` or a `string` property.
@@ -318,8 +323,8 @@ For a composite key, put a well-spread column such as `tenant_id` first, then th
 
 Read these files when the task needs the detail:
 
-- [references/driver-api.md](references/driver-api.md): connection-string keys, connection factories, command API, routing, prepared statements, pipelines, auth, telemetry, node stats, extensions, backups, low-level gRPC client.
-- [references/type-mapping.md](references/type-mapping.md): SQL type to `ColumnType`, .NET, EF Core, and Dapper mappings, and `INTERVAL` results.
+- [references/driver-api.md](references/driver-api.md): connection-string keys, connection factories, command API, routing, transactions and retry codes, prepared statements, pipelines, auth, telemetry, node stats, extensions, backups.
+- [references/type-mapping.md](references/type-mapping.md): SQL type to `ColumnType`, .NET, EF Core, and Dapper mappings, and `INTERVAL` parameters and results (`CamusInterval`, `TimeSpan`).
 - [references/ef-core.md](references/ef-core.md): provider options, model mapping, LINQ translation, JSONB, vectors, migrations, limits.
 - [references/dapper.md](references/dapper.md): `CamusValue`, array handlers, transactions with Dapper.
 

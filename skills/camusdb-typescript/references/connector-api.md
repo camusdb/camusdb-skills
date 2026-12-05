@@ -1,7 +1,7 @@
 # `camusdb` connector API
 
 Read this file when you need an exact option, method, helper, or export of the Node.js connector.
-Source docs: https://camusdb.github.io/docs/typescript-connector, https://camusdb.github.io/docs/prepared-statements, and https://camusdb.github.io/docs/data-types#intervals
+Source docs: https://camusdb.github.io/docs/typescript-connector (it describes version 0.16.0), https://camusdb.github.io/docs/prepared-statements, https://camusdb.github.io/docs/serializable-retries, and https://camusdb.github.io/docs/data-types#intervals
 
 ## Contents
 
@@ -9,8 +9,10 @@ Source docs: https://camusdb.github.io/docs/typescript-connector, https://camusd
 - Client options and connection-string keys
 - `CamusClient` members
 - Statement options
+- `WITH` statements
 - Result shapes
 - `camus` parameter helpers
+- Intervals
 - Transactions
 - Retries and errors
 - Prepared statements
@@ -50,7 +52,7 @@ The package is ESM only. Import with `import { ... } from 'camusdb'`.
 | `tokenLifetimeSeconds` | `TokenLifetime` | `600` | Fallback lifetime when the server reports none. The driver renews at 80 percent of it. |
 | `maxAutoPrepare` | `MaxAutoPrepare` | `128` | `0` disables auto-prepare. |
 | `autoPrepareMinUsages` | `AutoPrepareMinUsages` | `2` | Executions before auto-prepare. |
-| `channelPoolSize` | `ChannelPoolSize` | `2` | gRPC streams per endpoint. |
+| `channelPoolSize` | `ChannelPoolSize` | `8` | gRPC streams per endpoint. |
 | `coalescingThreshold` | `CoalescingThreshold` | `10` | gRPC; `1` disables coalescing. |
 | `coalescingDelayMs` | `CoalescingDelay` | `0` | gRPC coalescing delay in ms. |
 | `requestFrames` | `RequestFrames` | `true` | gRPC; pack waiting operations into one frame. |
@@ -84,7 +86,7 @@ Quote a value with `'` or `"` when it has `;` or edge spaces.
 | `call` | `(procedure, parameters?, options?) => Promise<ExecuteResult>` |
 | `ping` | `({ signal?, timeoutSeconds? }?) => Promise<boolean>` |
 | `beginTransaction` | `(options?: CamusTransactionOptions, signal?) => Promise<CamusTransaction>` |
-| `transaction<T>` | `(work: (txn) => Promise<T>, { maxAttempts?, transactionOptions?, signal? }?) => Promise<T>` |
+| `transaction<T>` | `(work: (txn) => Promise<T>, { maxAttempts?, transactionOptions?, signal? }?) => Promise<T>`; returns the value of `work` |
 | `prepare` | `(sql, options?) => Promise<void>` |
 | `isPrepared` | `(sql) => boolean` |
 | `preparedStatementCount` | getter |
@@ -111,6 +113,21 @@ Quote a value with `'` or `"` when it has `;` or edge spaces.
 
 `StatementOptions`: `transaction?`, `signal?` (`AbortSignal`), `timeoutSeconds?`, `int64?`, `jsonb?`.
 `AutocommitStatementOptions` adds `transactionOptions?` for the autocommit transaction.
+
+## `WITH` statements
+
+The connector finds the main statement after `WITH`, and handles it like the same statement with no `WITH`.
+
+```ts
+await client.execute(`
+  WITH retired AS (SELECT id FROM customers WHERE closed = true)
+  DELETE FROM orders AS o USING retired AS r WHERE r.id = o.customer_id
+`);
+```
+
+- Use `execute()` for a `WITH` followed by a write.
+- Use `query()` or `queryStream()` when the write has `RETURNING`.
+- This also works with prepared statements and pipelines.
 
 ## Result shapes
 
@@ -161,7 +178,7 @@ Decoded values:
 | `NULL` | `null` |
 
 `INTERVAL` is an expression type only. A table column cannot hold it. To store one, cast it to `STRING`.
-To pass a span as a parameter, bind a number and give it a unit: `INTERVAL @n DAY`.
+See "Intervals" for parameters.
 
 Over REST, `Infinity`, `-Infinity`, and `NaN` in a float cell arrive as JSON strings, and the driver returns them as strings.
 Over REST, a non-finite float parameter is written as JSON `null`. gRPC carries these values as floats.
@@ -181,6 +198,7 @@ Over REST, a non-finite float parameter is written as JSON `null`. gRPC carries 
 | `camus.vector(ArrayLike<number>)` | packed `float32` `BYTES` |
 | `camus.date(Date)` / `camus.dateTime(Date)` | `DATE` / `DATETIME` |
 | `camus.array(items, ColumnType.X)` | `ARRAY(X)`; needed for an empty array |
+| `camus.interval(isoText)` | ISO-8601 interval text; cast it with `CAST(@p AS INTERVAL)` |
 | `camus.null()` | typed `NULL` |
 | `camus.raw(columnValue)` | a raw wire `ColumnValue` |
 
@@ -191,6 +209,28 @@ Over REST, a non-finite float parameter is written as JSON `null`. gRPC carries 
 - UUID helpers: `isUuid`, `uuidToBytes`, `bytesToUuid`.
 - `CamusObjectId.generate()`, `CamusObjectId.generateAsString()`, `CamusObjectId.parse(str)`. An ObjectId starts with a timestamp.
 - `CamusVector.toBytes(...)`, `CamusVector.toFloats(bytes)`, `CamusVector.dimensions(bytes)`.
+
+## Intervals
+
+```ts
+import { CamusInterval } from 'camusdb';
+
+const rows = await client.query<{ name: string; duration: string }>(
+  `SELECT name, finished - started AS duration FROM jobs
+   WHERE finished - started > CAST(@limit AS INTERVAL)`,
+  { limit: CamusInterval.fromMilliseconds(60 * 60_000) },
+);
+const ms = CamusInterval.parse(rows.rows[0]!.duration).toMilliseconds();
+```
+
+- `CamusInterval` keeps the calendar parts, such as months. It does not turn a month into milliseconds.
+- A `CamusInterval` parameter binds as ISO-8601 text, such as `PT1H`. So does `camus.interval(text)`. Write `CAST(@p AS INTERVAL)` in SQL.
+- Interval results are strings. Parse them with `CamusInterval.parse(text)`.
+- `microseconds` is a `bigint`. `toString()` returns ISO-8601 text.
+- `toMilliseconds()` throws a `RangeError` when the interval has months.
+- `equals()` compares the three parts. SQL compares with 30 days for each month. So `P1M` and `P30D` are different helper values but equal in SQL.
+- The server has no interval array elements. To send interval text in an array, use `camus.array(items, ColumnType.String)`.
+- In SQL, you can also bind a number and give it a unit: `INTERVAL @n DAY`.
 
 ## Transactions
 
@@ -205,11 +245,13 @@ Presets: `DEFAULT_TRANSACTION_OPTIONS`, `OPTIMISTIC_TRANSACTION_OPTIONS`, `SNAPS
 - A deferred transaction that ran no statement sends nothing when it is disposed.
 - With learned routing, `BEGIN` waits for the first statement unless `affinity` is set.
 - Any failed statement ends the transaction on the server. A later statement or commit fails with `CADB0400`. `rollback()` succeeds and does nothing.
+- In the current release, a statement that fails to parse (`CADB0406`) does not abort the transaction. Roll back after any error anyway.
+- An autocommit statement has no handle to finalize again. If an autocommit write returns `CADB0509`, check whether it was applied before you send it again.
 
 ## Retries and errors
 
 - `withRetry<T>(operation: (attempt: number) => Promise<T>, { maxAttempts = 5, signal }?)`.
-- Backoff: 20 ms base, doubling, capped at 400 ms, with 25 percent jitter (`computeDelayMs(attempt)`).
+- Backoff: 20 ms before the first retry, then 40, 80, 160, and 320 ms, capped at 400 ms, with 25 percent jitter (`computeDelayMs(attempt)`). `transaction()` uses the same schedule.
 - `isRetryable(error)` is true for `CADB0502`, `CADB0504`, `CADB0505`. It walks `cause` chains. It is false for `CADB0509`.
 - In source, `isRetryable` also matches the message markers `MustRetry`, `AlreadyLocked`, and `commit returned Aborted`.
 - `CamusError` has `code` and `message`. Use `CamusError.is(value)`; it works across package copies.
@@ -223,10 +265,10 @@ A server can also send `CADB0400`. The constant name `InvalidParameter` does not
 
 - Auto-prepare runs on the second execution and keeps the 128 most recent registrations.
 - `await client.prepare(sql)` skips the warm-up for a hot statement.
-- Preparable: `SELECT`, `INSERT`, `UPSERT`, `UPDATE`, `DELETE`, `SHOW`, and a query that starts with a parenthesis. Others run inline.
+- Preparable: `SELECT`, `INSERT`, `UPSERT`, `UPDATE`, `DELETE`, `SHOW`, a `WITH` statement, and a query that starts with a parenthesis. Others run inline.
 - If the server refuses a registration, the statement keeps running inline.
 - Parameters still bind by name. The connector maps names to positions.
-- A repeated `@name` binds one value. A parameter that matches no placeholder is an error, and so is a placeholder with no parameter. Neither becomes `NULL`.
+- A repeated `@name` binds one value. A placeholder with no parameter is an error; it does not become `NULL`. A parameter that matches no placeholder is ignored, so a misspelled name fails through its placeholder.
 - A handle belongs to the node that prepared it. Behind a load balancer, the connector prepares each statement once on each node it reaches.
 - Preparing checks no privileges. The server checks them at each execution.
 
@@ -284,7 +326,7 @@ await pipeline.commit(); // commits only if every statement of the transaction s
 - After a failure, statements later in that exchange fail too. `commit` does not commit. Replay the transaction from `BEGIN`.
 - After `pipeline.commit()`, `txn.rollback()` does nothing and `txn.commit()` throws. `client.transaction` does not commit again.
 - `exchanges` is one per send over gRPC when the server announces frame version 2. Otherwise each step is one exchange.
-- DDL and `TRUNCATE` throw at queue time, and the pipeline stays usable.
+- DDL and `TRUNCATE` cannot be in a transaction pipeline. Queuing one throws a `CamusError`, and the pipeline stays usable.
 - Run one send at a time per pipeline.
 
 ## C# extensions
@@ -295,7 +337,7 @@ await client.call('transfer', { from: 'alice', to: 'bob', amount: 30 }); // CALL
 
 - `call` sends the parameters in the object's key order, because a procedure takes arguments by position.
 - A procedure name must be a plain identifier. Any other text throws `TypeError` before the call.
-- A parameter name must be ASCII letters, digits, or `_`, with an optional `@`. Any other name throws `CADB0400` before the call (from 0.13.0).
+- A parameter name for the built `CALL` must match `@?[A-Za-z0-9_]+`. Any other name returns `CADB0400` before the request is sent (from 0.13.0).
 - A key that is a whole number sorts first in JavaScript. Give parameters names.
 - `query`, `queryOne`, `scalar`, `queryStream`, and a pipeline also accept `CALL`. The result has no rows.
 - `CALL` is not prepared, and it needs a superuser in this server version.

@@ -6,6 +6,7 @@ limits, the mutation math, batching patterns, hot rows, and the priority gate.
 ## Contents
 
 - Limits
+- Statement timeout
 - What counts as a mutation
 - Batching an UPDATE or DELETE
 - Emptying or expiring rows
@@ -21,21 +22,55 @@ limits, the mutation math, batching patterns, hot rows, and the priority gate.
 | Mutations per user DML transaction | 20,000 | `max_mutations_per_transaction` | `CADB0506`, split the work |
 | Idle time inside an explicit transaction | 5 minutes (`300000` ms) | `transaction_idle_timeout_ms` | CamusDB rolls it back. The next statement gets `CADB0400` "Unknown transaction". |
 | Reaper interval | 30 seconds (`30000` ms) | `transaction_reaper_interval_ms` | How often CamusDB looks for idle transactions |
+| Execution time of one statement | `0`, no limit | `statement_timeout_ms` | `CADB0562`. Autocommit rolls back. An explicit transaction becomes rollback-only. |
 | Concurrent coordinator sessions per node | `0`, no gate | `kahuna.max_concurrent_sessions` | Queued, then `CADB0504` |
-| Open explicit transactions per node | `10000` | `max_open_explicit_transactions` | `CADB0558` on `BEGIN`, retry after a back-off. Autocommit is not counted. |
+| Open explicit transactions per node | `10000` | `max_open_explicit_transactions` | `CADB0558` on `BEGIN`, HTTP 503. Retry after a back-off. Autocommit is not counted. |
 | Rows in one buffered response | `1000000` | `max_buffered_result_rows` | `CADB0556`, the statement rolls back |
 | Estimated bytes in one buffered response | `268435456` (256 MiB) | `max_buffered_result_bytes` | `CADB0556`, the statement rolls back |
 
 Notes:
 
-- CamusDB checks the lifetime at range-lock acquisition and at commit.
+- CamusDB checks the lifetime at range-lock acquisition and at commit. After the
+  limit, `COMMIT` gives `CADB0505`. So does a statement that reads rows the
+  transaction has not read or changed yet, such as an `UPDATE` or a `DELETE`.
+  An `INSERT`, or an `UPDATE` of a row already read, can still succeed, but the
+  `COMMIT` fails.
+- An autocommit schema statement whose work commits separately, such as
+  `CREATE INDEX` or `DROP TABLE`, can finish after the lifetime deadline. The
+  row load of `CREATE TABLE ... AS SELECT` still has the limit.
 - CamusDB rejects a `CADB0506` statement before its writes reach storage.
 - A value `<= 0` for `max_mutations_per_transaction` disables the cap on user
   DML. Do this only on purpose.
 - Schema DDL and internal backfill run without the mutation cap. User DML is
-  always counted.
+  always counted. `CREATE TABLE ... AS SELECT` in an explicit transaction is
+  subject to the transaction limits.
+- `ALTER TABLE ... REWRITE STORAGE` and materialized view refreshes write in
+  batches, each with the regular mutation cap. Their batch sizes
+  (`large_value_rewrite_batch_rows`, `materialized_view_refresh_chunk_rows`)
+  must be at most half of `max_mutations_per_transaction`, or the node does not
+  start. Lower them before you lower the cap.
 - A `CADB0556` also rolls back a write with `RETURNING`. Use a streaming transport,
   or page the result. Inside an explicit transaction it aborts the transaction.
+
+## Statement timeout
+
+`statement_timeout_ms` (runtime, cluster, default `0` = off) bounds the
+execution time of one SQL statement. It applies from the next statement.
+
+```sql
+SET CLUSTER SETTING statement_timeout_ms = 30000;
+```
+
+- A statement over the limit gives `CADB0562 StatementTimeout`. An autocommit
+  statement rolls back. In an explicit transaction, roll the transaction back
+  before you retry.
+- It covers reads and writes, including the row load of
+  `CREATE TABLE ... AS SELECT`. A commit is never stopped. Schema DDL, such as an
+  index backfill, can run past the deadline.
+- Each automatic retry of a Serializable autocommit statement gets a new
+  deadline.
+- The driver retry helpers do not retry `CADB0562`. Make the statement cheaper,
+  or batch it.
 
 ## What counts as a mutation
 
@@ -220,12 +255,27 @@ To make background work cheaper, use a rate limit, not priority. Examples are
 
 ## Idle and abandoned transactions
 
-- An explicit transaction holds its locks until it ends.
-- CamusDB rolls it back after `transaction_idle_timeout_ms` with no statement.
+- An explicit transaction holds its locks until it ends. If it ran DDL, it also
+  holds the DDL lock of the database, and other schema changes wait.
+- The idle clock starts at `BEGIN` and resets when each statement finishes. For a
+  streamed result, that includes sending the rows. A running statement can
+  exceed the idle limit.
+- CamusDB rolls the transaction back after `transaction_idle_timeout_ms` with no
+  statement. The reaper runs every `transaction_reaper_interval_ms`, so a
+  transaction can stay open up to one interval longer. Both are runtime
+  settings. `0` or less for the idle timeout turns idle rollback off.
 - The Kahuna session timeout, equal to the lifetime cap, is the final backstop.
-- An idle transaction does not appear in `SHOW QUERIES`. Its connection appears
-  in `SHOW CONNECTIONS`.
+- An idle transaction does not appear in `SHOW QUERIES`. `SHOW TRANSACTIONS`
+  (one node) and `SHOW CLUSTER TRANSACTIONS` list open explicit transactions,
+  idle ones included, with `state`, `idle_ms`, `last_sql`, `modified_keys`, and
+  `holds_ddl_lock`.
+- `KILL TRANSACTION '<transaction_id>'` rolls one back and releases its locks.
+  Its client then gets `CADB0565 TransactionKilled` on the next statement and on
+  `COMMIT`. Its `ROLLBACK` succeeds. The helpers do not replay it.
 - Never wait for user input inside a transaction.
+
+For the kill codes (`CADB0566` to `CADB0569`) and permissions, use the
+`camusdb-troubleshooting` skill or the query activity docs.
 
 Docs:
 
@@ -236,3 +286,5 @@ Docs:
 - https://camusdb.github.io/docs/row-level-ttl
 - https://camusdb.github.io/docs/truncate-table
 - https://camusdb.github.io/docs/connection-model
+- https://camusdb.github.io/docs/settings-reference#statement-timeout
+- https://camusdb.github.io/docs/query-activity#open-transactions

@@ -7,7 +7,11 @@ Source: https://camusdb.github.io/docs/camus-cli
 ```bash
 dotnet tool install --global CamusDB.SqlSh
 dotnet tool update --global CamusDB.SqlSh
+dotnet tool update --global CamusDB.SqlSh --no-http-cache   # an update misses a new version
 ```
+
+NuGet caches feed responses for up to 30 minutes. `--no-http-cache` reads the feed again. Check
+the installed version with `camus-cli -v`.
 
 ## Syntax
 
@@ -18,18 +22,20 @@ camus-cli workload <init|run> <bank|northwind|factory|tpcc|tpcb> [options]
 
 ## Connection
 
-Without `-c`, the shell tries these in order:
+Without `-c`, the shell tries these in order. The banner shows the endpoint and the transport.
 
 ```text
 Endpoint=http://localhost:5096;Database=<database>;Protocol=grpc
 Endpoint=http://localhost:5095;Database=<database>;Protocol=rest
 ```
 
-- The connection string needs a valid absolute `Endpoint`, or a comma-separated pool.
+- `-c` takes the connection string keys of the .NET driver. `Endpoint` is required.
 - No `Protocol=` in `-c`: the shell tries gRPC, then REST, against the given endpoint.
 - `Protocol=grpc` or `Protocol=rest`: the shell uses only that protocol. No fallback.
 - No `Database=`: the shell starts with no selected database.
-- The shell pings first, so a wrong endpoint fails at startup.
+- The shell connects at startup, so a wrong endpoint fails at once.
+- A comma-separated `Endpoint` list is not failover. The shell checks the first node at startup and
+  sends statements to the nodes in turn. A stopped node fails the startup or the statement sent to it.
 
 ```bash
 camus-cli -c "Endpoint=http://localhost:5095;Database=mydb;Protocol=rest"
@@ -53,16 +59,17 @@ Extra connection-string keys shown in the docs:
 | --- | --- |
 | `[database]` | Optional database name. |
 | `-c`, `--connection-source` | Full connection string. |
-| `-e`, `--execute` | Run one SQL string, or several separated by `;`, then exit. |
+| `-e`, `--execute` | Run SQL, one statement or several separated by `;`, then exit. |
 | `-f`, `--file` | Run a `.sql` file and exit. Stops at the first error, exit status `1`. `-f -` reads stdin. |
 | `--format` | `table` (default), `json`, or `yaml`, for `-e` and `-f`. |
 | `-u`, `--user` | User to authenticate as. |
 | `-p`, `--password` | Password. Bare `-p`, or `-u` without `-p`, prompts without echo. |
 | `--token` | Use an existing bearer token. The shell does not renew it. |
 | `--allow-insecure-credentials` | Allow credentials to a non-local `http://` endpoint. Prints a warning. |
+| `--read-only` | Refuse statements that can change data or the server (see below). |
 | `--no-history` | Do not load or save history. |
 | `--tui` | Full-screen mode: catalog, editor, and results panes. |
-| `--force-rich` | Force the rich editor. |
+| `--force-rich` | Force the rich editor on an unrecognized terminal. |
 | `--diagnose-terminal` | Print terminal detection details and exit. |
 | `-h`, `--help` / `-v`, `--version` | Help and version. |
 
@@ -75,17 +82,33 @@ Extra connection-string keys shown in the docs:
 
 ## Shell commands (not server SQL)
 
+The prompt is `camus>`. A continued statement shows `   ->`. All other text goes to the server.
+
 | Command | Description |
 | --- | --- |
 | `use <database>` | Switch database. The database must exist. Blocked inside a transaction. |
-| `source <path> [--force]` | Stream a SQL file. Stops at the first error unless `--force`. |
-| `show prepared [sql]` | Show auto-prepared statements. Alias `\prepared`. |
+| `\d [name]`, `\d+ [name]` | List relations, or describe one. `\d+` adds comments, `WITH` options, view definitions, and trigger bodies. |
+| `\dt`, `\dv`, `\dm`, `\ds`, `\di [pattern]` | List tables, views, materialized views, sequences, or indexes. Letters combine: `\dtv`. |
+| `\df [pattern]`, `\df+ [pattern]` | List inline functions. `\df+` adds the compile state on this node and the `CREATE FUNCTION`. |
+| `\l` | List databases. |
+| `source <file> [--force]` | Stream a SQL file. Stops at the first error unless `--force`. |
+| `\export csv\|json\|yaml [to <file>] <query>` | Write query rows to a file. |
+| `\plan [flow\|table]` | Draw `EXPLAIN` as a flow diagram (default) or print the raw plan rows. |
+| `show prepared [sql]`, `\prepared` | Show auto-prepared statements. |
 | `backup ...` | Backup administration (see below). |
 | `clear` | Clear the screen. |
-| `exit` / `quit` | Exit. Blocked inside a transaction. |
+| `help`, `\h`, `\?`, `?`, `/help` | List the shell commands. |
+| `exit`, `quit`, `\q`, `/quit`, `/exit` | Exit. Blocked inside a transaction. |
 
-`use` and `source` also work inside `-e`, `-f`, and script files. A file may switch databases
-with `use`, but not inside an open transaction.
+- A `/` prefix works like `\` for `\d`, `\df`, `\l`, `\plan`, and `\export`.
+- `\d` patterns accept `*` and `?` and ignore case. A name in backticks matches exactly. The `\d`
+  commands need a current database and print tables only. A program should read the `SHOW`
+  statements instead.
+- `\export` without `to <file>` names the file after the first table plus a timestamp. An existing
+  file is replaced. A failed query does not change the target file.
+- `use` and `source` also work inside `-e`, `-f`, and script files. In a script, end a shell
+  command such as `\plan table` with `;`. Without it, the shell reads the next statement as part
+  of the command.
 
 ## Scripts and output
 
@@ -97,11 +120,35 @@ camus-cli app -e "SELECT * FROM users\G"                       # vertical output
 camus-cli app -e "select id, name from users" --format json | jq '.[].name'
 ```
 
-- The shell splits statements at `;`. It ignores `;` inside quotes, backticks, and comments.
-- Files stream. A dump larger than RAM works.
-- JSON: one array of objects per result set. YAML: one sequence per result set, separated by `---`.
-- `NUMERIC` prints as a string. `BYTES` prints as base64. `NULL` stays null.
-- An open transaction stops a `source` file even with `--force`.
+- With the table format, stdout starts with the version line, such as `CamusDB SQL Shell 0.19.1`.
+  Use `--format json` or `yaml` for output that holds only rows. A failed statement exits with `1`.
+- The shell splits statements at `;`. It ignores `;` inside quotes, backticks, dollar-quoted
+  bodies (`$$ ... $$`, `$tag$ ... $tag$`), and `--` or `/* */` comments.
+- `#` starts a comment only before the first token of a statement. After it, `#` is an operator,
+  so `SELECT 1 # note` returns `CADB0406`. Use `--` for a trailing comment.
+- Files stream. A dump larger than RAM works. At the first failed statement, `-f` prints the error
+  and the line of the statement.
+- JSON: one array of objects per result set; no rows writes `[]`. YAML: one sequence per result
+  set, separated by `---`. DDL writes no document. Status lines and errors go to stderr.
+- JSON types: `NUMERIC` is a string, `BYTES` is base64, `INTERVAL` is ISO-8601, `NULL` is null,
+  and `NaN` and infinities are strings. In the table format, `BYTES` prints as an `x'...'` literal.
+- An error shows its code and message, with a `^` under the position when the message gives one.
+  `CADB0560` and `CADB0561` add the `SET CLUSTER SETTING` statement that raises the limit.
+- A failure inside an open transaction stops a `source` file even with `--force`. The server ends
+  that transaction.
+
+## Read-only mode
+
+`camus-cli app --read-only` sends only reads: `SELECT`, `WITH` queries, set operations,
+`EXPLAIN`, `SHOW`, `DESC`, `DESCRIBE`, the transaction statements, the shell commands, and
+`backup list`, `backup chain`, and `backup gc preview`.
+
+- It refuses a write hidden after `WITH`, a locking read (`FOR UPDATE`, `FOR SHARE`), `nextval`
+  and `setval`, and `ANALYZE <table>`. It also refuses statements it does not recognize.
+- A refused statement does not reach the server, and an open transaction continues. With `-e` or
+  `-f`, the script stops with exit status `1`.
+- The check runs in the shell. It does not read C# function bodies. It prevents mistakes, but it
+  is not a security boundary. Use a server account with read privileges only for that.
 
 ## Transactions
 
@@ -111,21 +158,31 @@ commit;
 rollback;
 ```
 
-Only one transaction at a time. `Ctrl+C` rolls back an active transaction before exit.
+- Only one transaction at a time.
+- If a statement in the transaction fails, the transaction ends. This also applies to a failed
+  `commit` or `rollback`.
 
 ## Full-screen mode (`--tui`)
 
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` | Move between panes |
-| `F5` / `Ctrl+R` / `Shift+Enter` | Run every statement in the editor |
-| `Esc` | Cancel the running query |
-| `F1` | Toggle key list |
+| `Ctrl+R` / `F5` / `Shift+Enter` | Run the statement at the cursor |
+| `Ctrl+G` / `F6` | Run every statement in the editor |
+| `Esc` | Cancel the running query, or close the help |
+| `Ctrl+C` | Cancel the running query. When idle, quit. |
+| `F1` | Show all keys |
 | `F2` | Toggle the 500-row display cap (not a SQL `LIMIT`) |
-| `Ctrl+S` | Save editor text |
+| `F4` | Reload the catalog |
+| `Ctrl+T` / `Ctrl+D` | Open or close a tab (up to 9 tabs) |
+| `Ctrl+O`, `F8` / `F7` | Next or previous tab. `Alt+1` to `Alt+9` go to a tab. |
+| `Ctrl+S` | Save the text of all tabs |
 | `Ctrl+Q` | Quit |
 
-`backup` commands do not run inside `--tui`.
+- All tabs share one connection, so the current database and an open transaction apply to all
+  tabs. With a transaction open, `Ctrl+Q` and `Ctrl+C` ask before they roll back and quit.
+- The catalog reloads after DDL in this session. Press `F4` to see other sessions' changes.
+- `backup` commands do not run inside `--tui`. The mode needs an ANSI terminal.
 
 ## Authentication
 
@@ -135,8 +192,10 @@ CAMUS_USER=app CAMUS_PASSWORD=... camus-cli app
 camus-cli app --token "$CAMUS_ACCESS_TOKEN"
 ```
 
-- The shell refuses credentials to a non-local `http://` endpoint. Use `https://`.
-- A statement with `IDENTIFIED ... BY '...'` is kept out of the on-disk history.
+- The shell refuses credentials to a non-local `http://` endpoint. It returns `CADB0519` before
+  the password leaves the machine. Use `https://`.
+- A statement with a password, such as `CREATE USER ... IDENTIFIED BY` or `ALTER USER`, is kept
+  out of the on-disk history.
 
 ## Backup commands
 
@@ -144,11 +203,14 @@ camus-cli app --token "$CAMUS_ACCESS_TOKEN"
 backup full | incremental <parent-id> | coordinated | list | chain <leaf-id> | gc preview | gc
 ```
 
-- Backups are node-wide and need `kahuna.backup_dir`. Otherwise `CADB0700 BackupNotConfigured`.
+- Backups are node-wide and need `kahuna.backup_dir`. Otherwise `CADB0700`.
 - They need a superuser with auth on. With auth off, only a loopback caller may run them.
-- For backup and restore workflows, see https://camusdb.github.io/docs/backup-and-restore.
+- The shell cannot restore. For backup and restore workflows, see
+  https://camusdb.github.io/docs/backup-and-restore.
 
 ## History
+
+The shell saves the last 2,000 statements at exit and on `Ctrl+C`. Only your user can read the file.
 
 | Platform | Path |
 | --- | --- |
@@ -156,7 +218,13 @@ backup full | incremental <parent-id> | coordinated | list | chain <leaf-id> | g
 | Linux and macOS | `~/.config/camusdb/history.json` |
 | Windows | `%LOCALAPPDATA%\camusdb\history.json` |
 
-The TUI editor text persists as `query.sql` in the same directory.
+The TUI saves the text of its tabs to `tui-tabs.json` in the same directory.
+
+## Terminal detection
+
+The rich editor and `--tui` need an interactive ANSI terminal. On a terminal with an unknown
+`TERM`, the shell uses a simple prompt. Run `camus-cli --diagnose-terminal`, then use
+`--force-rich`, `CAMUS_FORCE_RICH=1`, or a known `TERM` such as `TERM=xterm-256color`.
 
 ## Workload subcommand
 
@@ -165,7 +233,7 @@ The TUI editor text persists as `query.sql` in the same directory.
 | `-c`, `--connection-source` | gRPC `localhost:5096`, then REST `localhost:5095` |
 | `--database` | `demo` |
 | `--rows` | `1000` (accounts for `bank`/`tpcb`, warehouses for `tpcc`) |
-| `--concurrency` | `64` |
+| `--concurrency` | `64` (workers for `run`, writers for `init`) |
 | `--duration` | `60` seconds |
 | `--locking` | `optimistic` (or `pessimistic`) |
 | `--isolation` | `serializable` (or `read-committed`) |

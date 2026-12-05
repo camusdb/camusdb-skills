@@ -1,6 +1,6 @@
 ---
 name: camusdb-sql
-description: Writes, ports, and reviews CamusDB SQL (the CamusSQL dialect). Covers SELECT, SELECT without FROM, joins, LATERAL, VALUES lists, correlated subqueries, EXISTS, derived tables, WITH (CTE), WITH RECURSIVE, UNION, INTERSECT, EXCEPT, window functions (OVER), generate_series, INSERT, UPDATE ... FROM, DELETE ... USING, RETURNING, ON CONFLICT, UPSERT, INSERT ... SELECT, CREATE TABLE ... AS SELECT, TRUNCATE, views, materialized views, SHOW TABLES, jsonb operators (->, ->>, @>), @name placeholders, backtick identifiers, CAST and ::, operator precedence, LIKE ... ESCAPE, ANY/ALL, CASE, coalesce, INTERVAL arithmetic, DATE and TIMESTAMP literals, and functions such as gen_id, date_add, date_trunc, date_bin, age, to_char, substr, regexp_replace, and sind. Use it when writing queries for CamusDB, porting SQL from PostgreSQL, MySQL, CockroachDB, or Spanner, or fixing errors such as CADB0400, CADB0403, CADB0404, CADB0406, CADB0407, CADB0413, CADB0420, CADB0506, CADB0525, CADB0533, CADB0538, CADB0547, CADB0557, or CADB0560.
+description: Writes, ports, and reviews CamusDB SQL (the CamusSQL dialect). Covers SELECT, SELECT without FROM, joins, LATERAL, VALUES lists, correlated subqueries, EXISTS, WITH (CTE), WITH RECURSIVE, UNION, INTERSECT, EXCEPT, window functions (OVER), generate_series, INSERT, UPDATE ... FROM, DELETE ... USING, RETURNING, ON CONFLICT, UPSERT, DEFAULT, INSERT ... SELECT, CREATE TABLE ... AS SELECT, TRUNCATE, views, WITH CHECK OPTION, materialized views, AS OF SYSTEM TIME, jsonb operators (->, ->>, @>), @name placeholders, backtick identifiers, CAST and ::, LIKE ... ESCAPE, ANY/ALL, CASE, coalesce, GREATEST, LEAST, INTERVAL arithmetic, time zones, and functions such as gen_id, date_add, date_trunc, to_char, substr, and setval. Use it when writing queries for CamusDB, porting SQL from PostgreSQL, MySQL, CockroachDB, or Spanner, or fixing errors such as CADB0400, CADB0406, CADB0407, CADB0409, CADB0413, CADB0420, CADB0506, CADB0525, CADB0527, CADB0533, CADB0538, CADB0547, CADB0557, CADB0560, CADB0561, or CADB0564.
 ---
 
 # CamusDB SQL
@@ -12,10 +12,8 @@ SQL that CamusDB accepts, and to port SQL from another engine.
 
 Other skills cover nearby topics. Point to them instead of going deep:
 
-- `camusdb-schema-design`: `CREATE TABLE`, types, keys, indexes, `jsonb` columns,
-  GIN indexes, constraints, sequences.
-- `camusdb-transactions`: `BEGIN`, isolation, locks, `SELECT ... FOR UPDATE`, retries,
-  transaction limits.
+- `camusdb-schema-design`: `CREATE TABLE`, types, keys, indexes, constraints, sequences.
+- `camusdb-transactions`: `BEGIN`, isolation, locks, `FOR UPDATE`, retries, limits.
 - `camusdb-query-performance`: `EXPLAIN`, plans, statistics, hints, the result cache.
 - `camusdb-csharp-extensions`: inline C# `CREATE FUNCTION` and `CREATE TRIGGER`.
 
@@ -29,8 +27,7 @@ Other skills cover nearby topics. Point to them instead of going deep:
 4. Check every function name in [references/functions.md](references/functions.md).
    Never assume that a PostgreSQL or MySQL function exists.
 5. Check each statement against "Not supported" below. Rewrite, do not hope.
-6. Confirm a `WHERE` on `UPDATE` and `DELETE`. Check the 20,000-mutation limit.
-7. Verify a non-trivial read with `EXPLAIN`, and a view with `SHOW CREATE VIEW`.
+6. Confirm a `WHERE` on `UPDATE` and `DELETE`. Verify a non-trivial read with `EXPLAIN`.
 
 ## Lexical rules
 
@@ -68,14 +65,12 @@ can replace any value, including `LIMIT`, `OFFSET`, and the `AS OF SYSTEM TIME`
 value. CamusDB has no `$1`, `?`, or `:name` placeholder. `?` is a `jsonb` operator.
 
 Prepare through a driver, not with SQL. "Prepared statements" in
-[references/statements.md](references/statements.md) has the rules and errors.
-Inline SQL over `max_statement_bytes` (default 8 MiB) fails with `CADB0557`. Bind
-large values as parameters.
+[references/statements.md](references/statements.md) has the rules and errors. Inline SQL
+over `max_statement_bytes` (default 8 MiB) fails with `CADB0557`: bind large values.
 
 ## SELECT
 
 ```sql
--- Clause order
 [WITH name AS (query) [, ...]]
 SELECT [DISTINCT] projections
 FROM source [AS OF SYSTEM TIME ...]
@@ -160,8 +155,7 @@ INSERT INTO scores (id, score) SELECT i, i * 10 FROM generate_series(1, 1000) AS
 - `CROSS JOIN LATERAL (...) AS o` and `LEFT JOIN LATERAL (...) AS o ON true` read
   columns of sources to the left. A table-function argument does so without the
   keyword: `FROM tasks t, generate_series(1, t.n) AS n`.
-- `(VALUES (1, 'a'), (2, 'b')) AS v (id, label)` is an inline relation. The alias
-  is required.
+- `(VALUES (1, 'a'), (2, 'b')) AS v (id, label)` is an inline relation. It needs an alias.
 - `IN (SELECT ...)` must return one column. `SELECT *` works when it expands to one.
 - An uncorrelated subquery works in any expression position. `ORDER BY` and
   `GROUP BY` refuse one with `CADB0400`.
@@ -173,12 +167,6 @@ INSERT INTO scores (id, score) SELECT i, i * 10 FROM generate_series(1, 1000) AS
   Read "Subqueries" in [references/statements.md](references/statements.md).
 - A derived table needs an alias. Alias each computed column inside it, or list
   names after the alias: `AS d (customer, spent)`.
-
-```sql
-SELECT u.email, d.post_count FROM app_users u
-JOIN (SELECT user_id, COUNT(*) AS post_count FROM posts GROUP BY user_id) d ON d.user_id = u.id
-WHERE EXISTS (SELECT * FROM posts p WHERE p.user_id = u.id AND p.published = true);
-```
 
 ## Writes
 
@@ -201,6 +189,7 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
   source first. These forms refuse `LIMIT`, `RETURNING *`, and source columns in
   `RETURNING`. Read "UPDATE ... FROM" in [references/statements.md](references/statements.md).
 - A multi-row `INSERT` is atomic. A repeated target column fails with `CADB0403`.
+  `SET col = DEFAULT` resets a column, except a sequence default (`CADB0533`).
 - `ON CONFLICT` takes a column list or `ON CONSTRAINT name`, then `DO NOTHING` or
   `DO UPDATE`. `DO UPDATE` must name a target. `excluded.c` is the proposed row.
   `UPSERT` updates on the primary key. Any failed statement ends an explicit
@@ -208,9 +197,9 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
 - `RETURNING` takes `*`, columns, scalar expressions, aliases, and parameters. It
   refuses aggregates and subqueries (`CADB0400`), sequence calls (`CADB0547`), and
   unknown columns (`CADB0404`). It needs `SELECT`. `UPDATE` returns the new row.
-- A gRPC non-query reply over 4 MiB fails with `CADB0550`. Stream the rows.
 - One transaction may write at most `max_mutations_per_transaction` mutations
-  (default 20,000). Excess fails with `CADB0506`. Split the work.
+  (default 20,000, `CADB0506`): split the work. A gRPC non-query reply over 4 MiB
+  fails with `CADB0550`: stream the rows.
 
 ### INSERT ... SELECT and CREATE TABLE ... AS SELECT
 
@@ -225,11 +214,15 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
 
 - `CREATE [MATERIALIZED] VIEW v AS SELECT ...`: alias each expression. A body may not
   mix `*` with other columns, use `AS OF SYSTEM TIME`, or carry hints. It can be a set
-  operation or use `WITH`. `REFRESH MATERIALIZED VIEW v` updates a materialized view.
+  operation or use `WITH`.
 - `CREATE VIEW` binds the body without running it. `CREATE OR REPLACE VIEW` may only
-  append columns (`CADB0529`).
-- Every view is read-only (`CADB0525`). A view runs with its **owner's** privileges.
-- A materialized view changes only on `REFRESH` (no `CONCURRENTLY`). `DROP TABLE`
+  append columns (`CADB0529`). A view runs with its **owner's** privileges.
+- DML works through a view over one table with no grouping, `DISTINCT`, `LIMIT`,
+  set operation, or `WHERE` subquery. Other views fail with `CADB0525`.
+  `WITH CHECK OPTION` refuses a row the view would not show (`CADB0527`). Read
+  "Write through a view" in [references/statements.md](references/statements.md).
+- A materialized view changes only on `REFRESH MATERIALIZED VIEW v` (no `CONCURRENTLY`).
+  Run it and `CREATE MATERIALIZED VIEW` in autocommit (`CADB0538`). `DROP TABLE`
   fails while a view depends on it (`CADB0530`).
 - Create a database explicitly: `CREATE DATABASE IF NOT EXISTS app;`. An unknown
   database gives `CADB0010`. `USE app;` is a `camus-cli` command only.
@@ -241,11 +234,13 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
 - Cast with `CAST(x AS type)` or `x::type`. `::` binds tighter than operators:
   write `(a + b)::text`. A float cast to `INT64` rounds half away from zero.
   `::int` and `::smallint` check 32-bit and 16-bit ranges (`CADB0420`).
+  `CAST(x AS STRING(N))` keeps the first `N` code points; `BYTES(N)`, `N` bytes.
 - Two values compare only when their types have a rule. `5 = '5'` and `bool_col = 1`
   fail with `CADB0400`. Cast one side. `date` with `datetime`, and a string with a
   date, work. Read "Comparison rule" in [references/functions.md](references/functions.md).
-- `CASE`, `COALESCE`, `IFNULL`, `NVL`, and `IF(cond, a, b)` return one type. Numbers
-  widen. `COALESCE(1, 'a')` fails with `CADB0400`, also in a branch that never runs.
+- `CASE`, `COALESCE`, `IFNULL`, `NVL`, `IF`, `GREATEST`, `LEAST`, and `ARRAY[...]`
+  elements take one type. Numbers widen: `ARRAY[1, 2.5]` is `ARRAY(FLOAT64)`.
+  `COALESCE(1, 'a')` fails with `CADB0400`, also in a branch that never runs.
   `COALESCE`, `IFNULL`, and `NVL` stop at the first non-`NULL` value.
 - A known mistake fails before any row is read, even on an empty table: an unknown
   function, a wrong argument count, a type clash, or a constant `1 / 0`.
@@ -259,9 +254,11 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
   No column can store one. Read "Intervals" in [references/functions.md](references/functions.md).
 - `arr[n]` reads element `n`, starting at 1. Out of range gives `NULL`.
   `x op ANY (array_or_subquery)`, `SOME`, and `ALL` take any comparison operator.
-- A statement deeper than 1,000 parse levels fails with `CADB0413`. So does one with
-  more than 64 nested set operations, or a `WITH` whose expansion copies more than
-  250,000 parse nodes. Replace a huge `CASE` with a join.
+- A statement deeper than 1,000 parse levels, with more than 64 nested set
+  operations, or with a `WITH` expansion over 250,000 parse nodes fails with
+  `CADB0413`: replace a huge `CASE` with a join. More than 64 tables, with subqueries
+  and view bodies, fail with `CADB0564`. A cluster can set a statement timeout
+  (`CADB0562`). Read "Statement limits" in [references/statements.md](references/statements.md).
 
 ```sql
 SELECT '42'::int + 1, CAST('2026-03-15' AS DATE), (ARRAY['a', 'b'])[1 + i % 2] FROM series;
@@ -272,14 +269,17 @@ SELECT id FROM orders WHERE 'news' = ANY (tags) AND created_at > now() - INTERVA
 
 Read [references/functions.md](references/functions.md) for the full catalog. Key rules:
 
-- Most functions return `NULL` for a `NULL` argument. `coalesce`, `ifnull`,
-  `nvl`, `nullif`, `if`, `concat`, and `json_valid` handle `NULL` differently.
+- Most functions return `NULL` for a `NULL` argument. `coalesce`, `ifnull`, `nvl`,
+  `nullif`, `if`, `greatest`, `least`, `concat`, and `json_valid` differ. `greatest`
+  and `least` skip `NULL` arguments, as in PostgreSQL (not MySQL).
 - `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`, `random()`, and `clock_timestamp()`
   change per call. `now()`, `current_timestamp()`, `current_date()`, and
   `unix_timestamp()` report the start of the transaction. Write the parentheses.
 - Session functions (`current_user()`, ...) are not allowed in a `DEFAULT` or a
   `CHECK`. `age()` is volatile, so a `CHECK` cannot use it either.
 - Times are UTC. `date_add`, `date_sub`, and `DATE + INTERVAL` return `DATETIME`.
+  `date_trunc`, `date_part`, and `to_char` take an optional IANA zone as the last
+  argument: `date_trunc('day', ts, 'America/New_York')`.
 - `sin`, `cos`, `atan2`, ... take radians. `sind`, `cosd`, `atan2d`, ... take degrees.
 - Text positions and lengths count code points. Sorting uses binary UTF-16 order,
   with no `COLLATE`.
@@ -290,18 +290,17 @@ Read [references/functions.md](references/functions.md) for the full catalog. Ke
   `CROSS APPLY`, `OUTER APPLY`.
 - `COUNT(DISTINCT x)`, `SELECT DISTINCT ... GROUP BY`, `SELECT DISTINCT COUNT(*)`.
 - A write inside a CTE, mutual recursion, `SEARCH`/`CYCLE`, `CREATE RECURSIVE VIEW`,
-  a standalone `VALUES` statement, `CORRESPONDING BY`, temporary views, updatable
-  views, `security_invoker`.
+  a standalone `VALUES` statement, `CORRESPONDING BY`, temporary views,
+  `INSTEAD OF` triggers, `security_invoker`.
 - `FILTER (WHERE ...)`, the `WINDOW` clause, `GROUPS` frames, `EXCLUDE`, `NULLS FIRST`,
   `ON DUPLICATE KEY UPDATE`, `MERGE`, `FOR SHARE`, `unnest`, `WITH ORDINALITY`.
-- `LIMIT` in `UPDATE ... FROM` or `DELETE ... USING`, `ORDER BY` in `UPDATE` or
-  `DELETE`, `INTERVAL` columns, `SUM` or `AVG` of intervals, `HOUR_MINUTE` units.
+- `ORDER BY` in `UPDATE` or `DELETE`, `INTERVAL` columns, `SUM` or `AVG` of intervals,
+  `HOUR_MINUTE` units, `TRUNCATE a, b`, `TRUNCATE ... CASCADE`, `REFRESH ... CONCURRENTLY`.
 - Array slices `a[1:2]`, `UPDATE ... SET a[1] = x`, `@>` and `<@` on an array, array
   text `'{a,b}'`. `@>`, `<@`, and `'{a,b}'` paths work on `jsonb`.
 - `jsonpath`, `doc['key']`, `row_to_json`, `jsonb_agg(x ORDER BY y)`, `NUMERIC(p, s)`,
   `ARRAY(NUMERIC)`, nested arrays, `regexp_matches`, `regexp_split_to_table`,
   POSIX classes such as `[[:alpha:]]`.
-- `TRUNCATE a, b`, `TRUNCATE ... CASCADE`, `REFRESH ... CONCURRENTLY`.
 
 ## Common mistakes
 
@@ -314,14 +313,15 @@ Read [references/functions.md](references/functions.md) for the full catalog. Ke
 - `WHERE int_col = '5'` (MySQL). It fails with `CADB0400`. Write `int_col = 5`.
 - A `LIKE` pattern with a literal `_` or `\`. Escape it: `'a\_%'`.
 - A plain `SELECT ... AS OF SYSTEM TIME` inside an explicit transaction. It works
-  only in autocommit, or as the source of `INSERT ... SELECT` or CTAS.
+  only in autocommit, or as the source of `INSERT ... SELECT` or CTAS. Write it once,
+  on the outer query: on a subquery, a CTE, or a set operand it fails (`CADB0409`).
 
 ## References
 
 Read these files in this skill:
 
-- [references/statements.md](references/statements.md): exact statement syntax,
-  `ON CONFLICT`, `RETURNING`, `UPDATE ... FROM`, prepared statements, and error codes.
+- [references/statements.md](references/statements.md): statement syntax, `ON CONFLICT`,
+  `UPDATE ... FROM`, writes through views, prepared statements, limits, and error codes.
 - [references/ctes-and-lateral.md](references/ctes-and-lateral.md): read before you
   write `WITH`, `WITH RECURSIVE`, `LATERAL`, or a `VALUES` source.
 - [references/functions.md](references/functions.md): read before you call any
@@ -336,13 +336,15 @@ Read these files in this skill:
 
 Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 
-- Dialect: `sql`, `sql-expression-syntax`, `data-types` (`#intervals`), `json`,
-  `statement-nesting-limit`, `functions`, `functions-*`.
+- Dialect: `sql`, `sql-expression-syntax`, `data-types` (`#intervals`, `#array-literals`,
+  `#casting-to-a-length`, `#conditional-result-types`), `json`, `statement-nesting-limit`,
+  `functions`, `functions-*` (`functions-null#greatest-and-least`,
+  `functions-datetime#time-zones`, `functions-set-returning#row-limit`).
 - Reads: `sql-queries` (`#with-queries`, `#recursive-ctes`, `#set-operations`,
   `#window-functions`, `#for-update`), `joins-and-subqueries` (`#lateral`,
-  `#values-sources`), `sql-fromless-select`, `time-travel-reads`.
-- Writes: `sql-writes` (`#joined-writes`, `#on-conflict`, `#returning`),
-  `insert-select-and-ctas`, `truncate-table`.
-- Objects and other: `views`, `materialized-views`, `databases`, `sql-inspection`,
-  `comment-on`, `prepared-statements`, `http-api`, `grpc-api`, `error-codes`,
-  `settings-reference`.
+  `#values-sources`), `sql-fromless-select`, `time-travel-reads` (`#restrictions`).
+- Writes: `sql-writes` (`#defaults`, `#joined-writes`, `#on-conflict`, `#returning`),
+  `insert-select-and-ctas`, `truncate-table`, `sql-transactions` (`#read-only-transactions`).
+- Objects and other: `views` (`#write-through-a-view`, `#with-check-option`),
+  `materialized-views`, `databases`, `sql-inspection`, `query-activity`, `comment-on`,
+  `prepared-statements`, `http-api`, `grpc-api`, `error-codes`, `settings-reference`.

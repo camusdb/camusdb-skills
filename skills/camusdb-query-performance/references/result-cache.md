@@ -8,8 +8,9 @@ enabled by default and does nothing until a query opts in with a hint.
 
 Add a hint only when all of these hold:
 
-- The query reads one table. No join and no set operation.
+- The query reads one table. No join, no view and no set operation.
 - It runs in autocommit mode, not inside `BEGIN ... COMMIT`.
+- It is not `SELECT ... FOR UPDATE`. Cached rows cannot take row locks.
 - It repeats often with the same parameter values.
 - Its data changes much less often than it is read.
 - Its result is small: at most 10,000 rows and 1 MiB by default.
@@ -32,11 +33,12 @@ SELECT * FROM orders o @{cache=hot_orders, ttl=30s};   -- @ form is an alias
 - `cache=<name>` names a family. Names are lowercased, so they are
   case-insensitive.
 - `ttl=<n>[ms|s|m|h]`. A bare integer is milliseconds. `ttl=0`, overflow, an
-  unknown unit or a non-integer are parse errors.
+  unknown unit, a non-integer or an unknown option fail with `CADB0400`.
 - `strict` validates every hit against live storage.
-- One hint per statement. Unknown options are parse errors.
+- One hint per statement. A second hint is a syntax error (`CADB0406`).
 - The hint applies to the whole `SELECT` result.
-- A hint on a join, or inside a `WHERE` subquery, is ignored.
+- A hint on a join, or only inside a `WHERE` subquery, is not used. The response
+  shows `bypass` with the reason.
 
 ## Eviction
 
@@ -61,6 +63,12 @@ schema versions, so post-DDL queries never match old entries.
 `strict` cost: up to a range scan per hit, bounded by
 `query_result_cache_strict_validation_max_keys` (10,000). Past the bound the
 entry counts as stale. Use `strict` for correctness across nodes, not for speed.
+
+`strict` needs a snapshot timestamp. Only two reads have one: an
+`AS OF SYSTEM TIME` read, and an autocommit read under the Serializable default
+with key-range sharding off. For any other read, a `strict` hint returns live
+rows and stores no entry. A strict entry whose row dependencies pass
+`query_result_cache_max_point_deps` is not stored either.
 
 ## Cache key
 
@@ -98,6 +106,11 @@ Bypass reasons:
 | `cache-disabled` | `query_result_cache_enabled: false` | Enable it or remove the hint |
 | `oversized-result` | Result exceeded row or byte caps, or the cache is full | Add `LIMIT`, narrow columns, or raise caps |
 | `dependency-limit` | Too many dependencies, or a strict entry lost point dependencies to the cap | Narrow the query |
+| `join` | The query joins tables | Remove the hint, or cache a single-table read |
+| `derived-source` | The query reads through a view | Read the base table |
+| `inner-hint` | The hint is only in a `WHERE` subquery | Put the hint on the outer table |
+| `in-transaction` | The query runs in an explicit or a write transaction | Run it in autocommit mode |
+| `non-deterministic` | The query calls a volatile function | Remove the hint |
 
 `EXPLAIN` adds a static `cache` row:
 `family=<name>, eligible=<true|false>[, reason=<join|cache-disabled>], ttl=<n>ms|default, strict=<bool>`.
@@ -147,7 +160,10 @@ stored.
 
 ## Common mistakes
 
-- Hinting a join. It always bypasses (`reason=join`).
+- Hinting a join or a read through a view. It always bypasses (`join`,
+  `derived-source`).
+- Expecting `strict` on every read. Without a snapshot timestamp it stores
+  nothing.
 - Expecting a set operation result in the cache. `UNION`, `INTERSECT` and `EXCEPT`
   results are never stored.
 - Hinting inside an explicit transaction, including `READ ONLY`. It reads live

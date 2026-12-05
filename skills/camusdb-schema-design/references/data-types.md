@@ -9,7 +9,7 @@ https://camusdb.github.io/docs/joins-and-subqueries.
 
 ## Type table
 
-| SQL type | Stores | Stored size | Indexable | `DESC` in an index |
+| SQL type | Stores | Stored in the row | Indexable | `DESC` in an index |
 | --- | --- | --- | --- | --- |
 | `OID` | A 12-byte ObjectId | 12 bytes | Yes | Yes |
 | `UUID` | A 128-bit UUID | 16 bytes | Yes | Yes |
@@ -17,17 +17,20 @@ https://camusdb.github.io/docs/joins-and-subqueries.
 | `INT`, `INTEGER` | A signed 32-bit range, stored as `INT64` | 8 bytes | Yes | Yes |
 | `SMALLINT` | A signed 16-bit range, stored as `INT64` | 8 bytes | Yes | Yes |
 | `SERIAL`, `BIGSERIAL` | An `INT64` identity column | 8 bytes | Yes | Yes |
-| `NUMERIC` | An exact decimal, precision 38, scale 9 | Fixed-point | Yes | See note |
+| `NUMERIC` | An exact decimal, precision 38, scale 9 | 16 bytes | Yes | See note |
 | `FLOAT64` | An IEEE-754 double | 8 bytes | Yes | Yes |
 | `FLOAT32` | An IEEE-754 single | 4 bytes | Yes | Yes |
-| `BOOL` | A boolean | 1 byte | Yes | Yes |
-| `STRING`, `STRING(N)` | Unicode text | Length prefix + text | Yes | No |
-| `DATE` | A calendar date, UTC ticks at midnight | Ticks | Yes | Yes |
-| `DATETIME` | An instant in UTC | Ticks | Yes | Yes |
+| `BOOL` | A boolean | One bit in a bitmap | Yes | Yes |
+| `STRING`, `STRING(N)` | Unicode text | UTF-8 bytes, variable | Yes | No |
+| `DATE` | A calendar date, UTC ticks at midnight | 8 bytes | Yes | Yes |
+| `DATETIME` | An instant in UTC | 8 bytes | Yes | Yes |
 | `INTERVAL` | A span of months, days, and microseconds | Not storable: expressions only | No | No |
-| `BYTES`, `BYTES(N)` | Opaque bytes | Length prefix + bytes | Yes | No |
-| `ARRAY(T)` | An ordered list of scalar `T` | Element type + elements | No | No |
-| `JSONB` | One JSON document | One format byte + canonical CBOR | GIN only | No |
+| `BYTES`, `BYTES(N)` | Opaque bytes | The bytes, variable | Yes | No |
+| `ARRAY(T)` | An ordered list of scalar `T` | The encoded elements, variable | No | No |
+| `JSONB` | One JSON document | Canonical CBOR, variable | GIN or expression index only | No |
+
+A `NULL` is one bit in the row's null bitmap. A `NULL` fixed-width cell still
+uses its bytes. Source: https://camusdb.github.io/docs/storage#row-values.
 
 Note: the docs list the `DESC` types as `OID`, `UUID`, `INT64`, `FLOAT64`,
 `FLOAT32`, `BOOL`, `DATE`, and `DATETIME`. They do not name `NUMERIC`. Do not
@@ -75,10 +78,11 @@ ordinary column name.
 | Enumerated status | `STRING(N)` plus `CHECK (status IN (...))` | |
 | JSON document you query inside | `JSONB` | `STRING` |
 | JSON text you must keep byte for byte | `STRING` with the text JSON functions | `JSONB`; it stores a canonical form |
-| A JSON value you sort, range-scan, or enforce | A typed column beside the document | Expecting an index on `doc ->> 'k'` |
+| A JSON value you look up, sort, or keep unique | An expression index on `(doc ->> 'k')` | A copy in a second column only for an index |
+| A JSON value a foreign key uses | A typed column beside the document | A foreign key on the document |
 | Blob, image, archive | `BYTES` with `STORAGE EXTERNAL` | |
 | Vector embedding | `BYTES(N) STORAGE PLAIN` plus a `CHECK` on `vector_dims(...)` | |
-| List of tags | `ARRAY(STRING)` when you never filter by an index on it | `ARRAY` when you need an index |
+| List of tags or ids | `ARRAY(STRING)` or `ARRAY(OID)` when you never filter by an index on it | `ARRAY` when you need an index |
 
 `INTERVAL` exists in expressions only. A column cannot use it. See
 [INTERVAL](#interval). Every `DATETIME` is an instant in UTC. CamusDB parses
@@ -133,6 +137,22 @@ SELECT CAST(32768 AS SMALLINT);  -- CADB0420
 - `CAST('2.5' AS INT64)` fails with `CADB0400`. A string must spell an integer.
 - An `INT64` column refuses a float value without a `CAST`.
 
+## Conversions on write
+
+An `INSERT` or `UPDATE` converts these values to the column type:
+
+| Column type | Values that convert |
+| --- | --- |
+| `FLOAT64`, `FLOAT32` | An integer, a `NUMERIC`, or a number in a string, such as `'2.5'` or `'NaN'` |
+| `NUMERIC` | An integer, a float, or a decimal number in a string, such as `'19.99'` |
+| `DATE`, `DATETIME`, `UUID`, `OID` | A string in the literal form of the type. A `DATE` converts to `DATETIME`. |
+| `BYTES` | A hexadecimal string with a `0x` or `\x` prefix |
+| `JSONB` | JSON text |
+
+Other pairs fail with `CADB0401`. For example, `'30'` into an `INT64` column
+and `'true'` into a `BOOL` column fail. Write `CAST('30' AS INT64)`.
+Expressions do not convert strings: `SELECT '5' + 1` fails with `CADB0400`.
+
 ## FLOAT64 and FLOAT32
 
 - `'Infinity'`, `'-Infinity'`, and `'NaN'` are values. Write them as text, with
@@ -159,6 +179,13 @@ SELECT CAST(32768 AS SMALLINT);  -- CADB0420
   applies to `INSERT`, `UPDATE`, and `DEFAULT`.
 - A `DATETIME` value written to a `DATE` column is refused.
 - A `DATETIME` literal can be a bare date: `'2026-03-15'`.
+- Datetime text with an offset, such as `'2026-03-15T07:00:00-05:00'`, is
+  converted to UTC. Text with no offset is read as UTC.
+- An hour-only offset such as `+00`, which pg_dump writes, fails. Write
+  `+00:00` or `Z`.
+- Text in the right form with a field out of range names the field in the
+  error. For example, `DATE '2026-02-30'` reports that February 2026 has 28
+  days.
 - A comparison parses a string into the `DATE` or `DATETIME` type. Text that
   does not parse fails with `CADB0400`.
 - A typed literal gives an expression its type without a column:
@@ -282,8 +309,10 @@ Rules for a `JSONB` column:
 - It cannot be in a primary key, a `UNIQUE` constraint, or an ordered index. It
   fails with `CADB0400`. It cannot be in a foreign key.
 - `ARRAY(JSONB)` is not a type. An array of documents is one document.
-- No expression index exists on `(doc ->> 'k')`. Copy that value to a typed
-  column if you need order, uniqueness, or a foreign key.
+- Index one field with an expression index:
+  `CREATE UNIQUE INDEX users_email ON users ((doc ->> 'email'))`. Queries must
+  use the same expression. See [ddl-syntax.md](ddl-syntax.md#expression-indexes).
+- A foreign key needs a typed column. Copy the value to a column for that case.
 - `STORAGE` applies as for `STRING`. The default is `EXTENDED`.
 - Nesting is limited to 512 levels (`CADB0419 JsonNestingTooDeep`). The limit is
   fixed.
@@ -294,8 +323,8 @@ Rules for a `JSONB` column:
 - A gRPC client built before `JSONB` support reads every cell as `NULL`, with no
   error. Update the client first.
 
-The docs do not say if a `JSONB` column can be an `INCLUDE` column of an ordered
-index. Test it before you rely on it.
+An `INCLUDE` column of a covering index can have any column type, so a
+`JSONB` column can be included. It is stored, not ordered.
 
 GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 
@@ -303,8 +332,8 @@ GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 
 - Fixed precision 38 and scale 9. Range: `-99999999999999999999999999999.999999999`
   to `99999999999999999999999999999.999999999`.
-- `NUMERIC(10, 2)` and `DECIMAL(10, 2)` are rejected. Enforce a scale with a
-  `CHECK` if you need one.
+- `NUMERIC(10, 2)` and `DECIMAL(10, 2)` fail with `CADB0533`. Enforce a scale
+  with a `CHECK` if you need one.
 - More than 9 fractional digits round half away from zero.
 - Overflow fails with `CADB0417 NumericValueOutOfRange`.
 - `NUMERIC` with `NUMERIC` or `INT64` returns `NUMERIC`. `NUMERIC` with a float
@@ -327,8 +356,14 @@ GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 
 - `N` must be a positive integer.
 - The bound is a maximum, not a fixed width.
-- A longer value fails with `CADB0302 ValueTooLong`. CamusDB never truncates.
-  This applies to `INSERT`, `UPDATE`, `CAST`, and a `DEFAULT`.
+- A longer value written to the column fails with `CADB0302 ValueTooLong`.
+  A write never truncates.
+- An explicit cast cuts the value: `CAST(x AS STRING(N))` keeps the first `N`
+  code points, and `CAST(x AS BYTES(N))` keeps the first `N` bytes. `::`,
+  `VARCHAR(N)`, `CHAR(N)`, `TEXT(N)`, and `BLOB(N)` do the same. Use it to
+  truncate on purpose. An invalid length fails with `CADB0400`.
+- A view or `CHECK` made by an older build can have lost the length of a sized
+  cast. Recreate it to apply the length.
 - A `NULL` is not checked against the bound.
 - For an exact byte count, add a `CHECK`.
 - An emoji such as `🙂` is one code point, so it fits in `CHAR(1)`. Combining
@@ -353,13 +388,18 @@ GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 ## ARRAY(T)
 
 - `T` must be a scalar type. `ARRAY(ARRAY(INT64))` is rejected.
-- An array cannot be a primary key column or an index key column. It can be
-  an `INCLUDE` column of a covering index.
+  `ARRAY(OID)` is valid.
+- An array cannot be a primary key, unique key, or index key column. It fails
+  with `CADB0400`, even on an empty table. It can be an `INCLUDE` column of a
+  covering index.
 - An element can be `NULL`.
 - Subscripts start at `1`: `tags[1]`. An index outside the array gives `NULL`.
 - Use `cardinality`, `array_length`, `array_contains`, `= ANY(...)`, and
   `> ALL(...)` to read an array.
 - An empty literal `ARRAY[]` adopts the column element type.
+- An `ARRAY[...]` literal converts its elements to a common type, as `CASE`
+  and `COALESCE` do. `ARRAY[1, 2.5]` is `ARRAY(FLOAT64)`. `ARRAY[1, true]`
+  fails with `CADB0400`.
 - In a `CHECK`, use `cardinality(tags)` for a length rule.
   `array_length(tags, 1)` returns `NULL` for an empty array, so the check passes.
 
@@ -375,7 +415,7 @@ GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 | `OID` | A quoted 24-character hex string | `'507f1f77bcf86cd799439011'` |
 | `UUID` | A quoted UUID, with hyphens or 32 hex digits | `'550e8400-e29b-41d4-a716-446655440000'` |
 | `DATE` | A quoted `yyyy-MM-dd`, or a typed literal | `'2026-03-15'`, `DATE '2026-03-15'` |
-| `DATETIME` | A quoted ISO-8601 UTC string, or a typed literal | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15T12:00:00Z'` |
+| `DATETIME` | A quoted ISO-8601 string with `Z` or an offset, or a typed literal | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15T12:00:00Z'` |
 | `INTERVAL` (expressions only) | `INTERVAL '...'` | `INTERVAL '7 days'` |
 | `BYTES` | Hex in `X'...'` (even digit count) | `X'DEADBEEF'` |
 | `ARRAY(T)` | `ARRAY[...]` | `ARRAY[1, 2, 3]` |
@@ -389,26 +429,45 @@ String literal rules:
   stores the backslashes.
 - Escape a quote by repeating it: `'it''s ready'`.
 - Use `E'...'` for control characters: `E'line1\nline2'`.
-- `0xFF` is an integer, not bytes. Use `X'FF'`.
+- `0xFF` is not a valid literal. It fails with `CADB0400`. Use `X'FF'`.
 - `to_id('...')` and `str_id('...')` convert 24 lowercase hex characters to an
   `OID`.
 
 ## Defaults
 
+Source: https://camusdb.github.io/docs/sql-schema#column-defaults and
+https://camusdb.github.io/docs/sql-writes#defaults.
+
 | Default | Column type | Behavior |
 | --- | --- | --- |
 | A constant, such as `DEFAULT (0)` | Any matching type | Stored in the schema. |
+| A deterministic expression, such as `DEFAULT (1 + 2)` or `DEFAULT (upper('new'))` | Any matching type | Evaluated once by the DDL. `SHOW CREATE TABLE` shows the stored value: `DEFAULT(3)`. |
 | `DEFAULT (gen_id())` | `OID` | New ObjectId per row. Time-ordered. |
 | `DEFAULT (gen_uuid_v4())` | `UUID`, `GUID` | Random UUID per row. |
 | `DEFAULT (gen_uuid_v7())` | `UUID`, `GUID` | Time-ordered UUID per row. |
+| `DEFAULT (random())` | `FLOAT64` | Random number per row. |
 | `DEFAULT (nextval('seq'))` | `INT64` or a narrower integer | Next sequence value. A value outside the column range fails with `CADB0420`. |
-| `DEFAULT (now())` | `DATETIME` | Current time. All rows of one statement get the same value. |
+| `DEFAULT (now())` | `DATETIME` | Transaction start time. All rows of one transaction get the same value. |
+| `DEFAULT (clock_timestamp())` | `DATETIME` | Time of the insert. |
 | `DEFAULT (DATE '2026-03-15')` | `DATE`, `DATETIME` | A typed literal. The parentheses are required. |
 
-- A function default must be a bare call with no argument.
-- A default whose type does not match the column is rejected, for example
-  `DEFAULT (gen_id())` on a `UUID` column.
-- A string default longer than the column bound fails with `CADB0302`.
+- A volatile default must be one zero-argument call, and the call must be the
+  whole default. `DEFAULT (random() * 10)` and `DEFAULT (round(random()))` fail
+  with `CADB0400`.
+- A default cannot read a column or a parameter, and cannot hold a subquery,
+  an aggregate, or a window function. Session functions such as
+  `current_user()` cannot be defaults.
+- The default must have the column type, or convert to it as an inserted value
+  does. Otherwise the DDL fails with `CADB0400`, for example `gen_id()` on a
+  `UUID` column.
+- Keep a string default within the column bound.
+- `DEFAULT` in `INSERT ... VALUES` and `UPSERT ... VALUES` gives the same value
+  as an omitted column: a constant, a function evaluated for that row, or the
+  next sequence value.
+- `UPDATE ... SET c = DEFAULT` and `ON CONFLICT DO UPDATE SET c = DEFAULT`
+  reset a column. A function default is evaluated per row. A column with no
+  default becomes `NULL`. A sequence default fails with `CADB0533`. Write
+  `DEFAULT` as the whole value: `SET c = DEFAULT + 1` fails with `CADB0400`.
 
 ## Reserved type keywords
 

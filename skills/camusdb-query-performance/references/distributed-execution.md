@@ -59,8 +59,13 @@ A scan becomes a `gather` only when all hold:
   forced-index scans stay local.
 - The node is in cluster mode with key-range sharding on.
 - The table placement has more than one span.
-- The transaction is not optimistic.
+- The transaction does not validate its reads at commit. Optimistic transactions
+  do, and so do pessimistic ones with `track_and_validate` read validation.
+- The transaction has not written yet. After a write to any table, every span
+  reads through the transaction's session.
 - It is not the read half of an `UPDATE` or `DELETE`.
+
+Local and remote spans read at the same timestamp, also at Read Committed.
 
 A peer receives a span only when its filter is shippable. Not shippable:
 
@@ -100,8 +105,8 @@ Conditions:
   one remote leader.
 - The `ON` predicate and the probe filter are shippable.
 - The join is inner. Left outer joins never broadcast.
-- The query is not collecting cache dependencies, folding reads through one
-  session, or taking exclusive predicate locks.
+- The transaction meets the gather conditions above. The query is not collecting
+  result-cache dependencies.
 
 The decision uses the true build row count at run time.
 
@@ -124,7 +129,11 @@ physical  table-scan    table=orders
 - `standalone node`
 - `placement has a single span`
 - `transaction folds reads (optimistic read-set needs one session stream)`
+- `transaction has uncommitted writes (a peer reads committed rows only)`
 - `exclusive predicate locks (DML write path)`
+
+A join shows `distributed=no (not eligible)`. A broadcast join is decided at run
+time, so only `EXPLAIN (ANALYZE)` shows it, as `ran=broadcast`.
 
 `EXPLAIN (ANALYZE)` adds one `gather-span` row per span. A broadcast join adds
 `broadcast-span` rows with the same columns:

@@ -5,7 +5,7 @@ The docs call this page the HTTP/JSON protocol reference. It is for driver autho
 in languages without a driver, health probes, and endpoint diagnostics. Application code in
 .NET, TypeScript, or Python uses its driver, which handles encoding, tokens, transaction handles,
 and retries.
-Source docs: https://camusdb.github.io/docs/http-api, https://camusdb.github.io/docs/prepared-statements, and https://camusdb.github.io/docs/sql-authentication
+Source docs: https://camusdb.github.io/docs/http-api, https://camusdb.github.io/docs/prepared-statements, https://camusdb.github.io/docs/sql-authentication, and https://camusdb.github.io/docs/settings-reference#statement-timeout
 
 ## Contents
 
@@ -27,9 +27,10 @@ Source docs: https://camusdb.github.io/docs/http-api, https://camusdb.github.io/
 
 - Every request and response property uses camel case.
 - SQL, transaction, and row endpoints use `POST` with `Content-Type: application/json`.
-- The SQL query, streaming-query, non-query, and DDL endpoints return `CADB0400` for a malformed
-  JSON body, including an escaped lone surrogate half. The message gives the JSON path and byte
-  position. Administrative endpoints do not all have this check yet.
+- Every endpoint that reads a JSON body returns `CADB0400`, HTTP 400, for a malformed body, including
+  an escaped lone surrogate half. The message gives the JSON path and byte position, for example
+  `The request body is not valid JSON at $.parameters.@a.strValue (line 1, byte 97).`
+  The cluster endpoints under `/v1/cluster/` put this message in `reason`, because their response has no `code`.
 - Valid JSON with invalid SQL text or parameters follows the engine rules. A lone surrogate half in
   a SQL string parameter fails with `CADB0400` before execution.
 - `GET /ping` and `GET /health` answer without a credential. `GET /v1/admin/stats` returns node stats.
@@ -37,7 +38,9 @@ Source docs: https://camusdb.github.io/docs/http-api, https://camusdb.github.io/
 - Success bodies carry `"status": "ok"`. Failures carry `"status": "failed"`, `code`, and `message`.
 - Create a database before any table, DML, or query uses it.
 - Autocommit SQL runs Serializable by default.
-- Cancelling the HTTP request cancels the server-side query.
+- Cancelling the HTTP request cancels the server-side query. A write that already started can still commit, so the outcome is unknown to the client.
+- The server records a canceled HTTP request as status 499.
+- The SQL endpoints return `CADB0407` for `BEGIN`. Use `/start-transaction`.
 
 ## Request limits
 
@@ -56,7 +59,15 @@ Each limit applies per node. An operator can change it with `SET CLUSTER SETTING
 - The stream route buffers a write with `RETURNING` before commit, so `CADB0556` applies there.
 - Bound parameter values do not count toward `max_statement_bytes`. Bind large values.
 - Retry `CADB0558` after a backoff. Autocommit statements are not counted.
-- There is no per-client rate limit and no statement timeout.
+- These limits bound the resources of a node. They are not rate limits for each client.
+
+Statement timeout: the cluster setting `statement_timeout_ms` (runtime, default `0`, which means off) bounds
+the run time of one SQL statement.
+
+- A statement over the limit returns `CADB0562` (`StatementTimeout`), HTTP 400.
+- An autocommit statement rolls back. In an explicit transaction, the transaction becomes rollback-only. Roll it back before you retry.
+- Each automatic retry of a Serializable autocommit statement gets a new deadline.
+- Commits and schema DDL, such as an index backfill, can run past the deadline.
 
 ## Authentication and tokens
 
@@ -153,7 +164,7 @@ default form. A string document such as `"abc"` is valid in both forms, so the m
 | `POST /drop-db` | `{ databaseName }` |
 | `POST /close-db` | `{ databaseName }` |
 | `POST /create-table` | Structured table definition. Prefer SQL DDL. Foreign-key `onDelete` and `onUpdate` accept `"no action"` and `"restrict"`; `cascade`, `set null`, or `set default` returns `CADB0533`. |
-| `POST /execute-sql-ddl` | Schema SQL. Server-level statements can omit `databaseName`. |
+| `POST /execute-sql-ddl` | Schema SQL. Server-level statements can omit `databaseName`. `RENAME DATABASE a TO b` (or `ALTER DATABASE a RENAME TO b`) renames a database. |
 | `POST /execute-sql-query` | `SELECT`, `SHOW`, and writes with `RETURNING`. Buffered. |
 | `POST /execute-sql-query-stream` | Same body; NDJSON streaming response. |
 | `POST /execute-sql-non-query` | `INSERT`, `UPDATE`, `DELETE`. |
@@ -183,6 +194,11 @@ Request fields for the three SQL endpoints:
 | `discardReturningRows` | Non-query only: return just the count. |
 
 The server ignores isolation, mode, locking, and priority when the request resumes a transaction.
+A read-only request to `/execute-sql-query` also ignores `locking`. An unknown `locking` or `priority` value returns `CADB0400`.
+
+A statement that changes data or schema, sent with `"transactionMode": "ReadOnly"`, returns `CADB0849`
+(`ReadOnlyTransaction`), HTTP 400. This includes DDL on `/execute-sql-ddl` and `nextval()` on `/execute-sql-query`.
+A transaction started read-only returns the same error.
 
 ### `/execute-sql-query` response
 
@@ -266,8 +282,14 @@ POST /start-transaction
 - Pass `txnIdPT` and `txnIdCounter` on each SQL or row request of the transaction.
 - Commit or roll back with `{ databaseName, txnIdPT, txnIdCounter }`.
 - `/start-transaction` accepts an optional `causalToken`. Send the token of your last commit. It is the transaction's floor.
-- A successful commit returns `causalToken` when it has a commit timestamp. It can be `null`. Carry it into the next `/start-transaction` or autocommit query.
+- A successful commit returns `causalToken` and `commitTimestamp`, each an object with `n`, `l`, and `c`.
+  - `commitTimestamp` is the HLC timestamp of all the writes. It is `null` for a transaction that wrote nothing or rolled back. Autocommit responses do not have it.
+  - Two transactions that write the same row are in commit-timestamp order. With the default pessimistic locking, a commit that read another's write can still get a lower timestamp.
+  - A retry of the commit after `CADB0509` returns the same `commitTimestamp`.
+  - `causalToken` is above the commit timestamp. Carry it into the next `/start-transaction` or autocommit query.
 - A failed statement rolls the transaction back at once. A later statement or commit fails with `CADB0400` ("Unknown transaction").
+  In the current release, a statement that fails to parse (`CADB0406`) does not abort it. Roll back after any error anyway.
+- A read-only transaction (`"transactionMode": "ReadOnly"`) refuses writes and DDL with `CADB0849`.
 - `/rollback-transaction` after that failure succeeds and does nothing. Start a new transaction to continue.
 - A begin past the node cap fails with `CADB0558`, HTTP 503.
 - Send every request of a transaction to the node that started it. Other nodes reject the handle.
@@ -279,6 +301,7 @@ POST /start-transaction
 
 A prepared statement registers SQL once. Later executions send a handle and positional values.
 Preparable: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `SHOW`. `/execute-sql-ddl` rejects a handle; it does not ignore it.
+Schema, database, and user administration statements return `CADB0400` at prepare.
 
 ### `POST /prepare-sql-statement`
 
@@ -347,6 +370,7 @@ On `/execute-sql-query-stream`, the server resolves the handle before it writes 
 
 - Filters: `{ "columnName": "year", "op": ">=", "value": <ColumnValue> }`. `op` is a comparison string such as `=`, `>=`, or `<`.
 - Order: `{ "columnName": "year", "type": 1 }` where `0` is ascending and `1` is descending.
+  In the current release, a `/query` request with `orderBy` returns HTTP 500 with an internal error. Sort with SQL `ORDER BY`.
 - `/insert`: `{ databaseName, tableName, values: { col: ColumnValue } }`.
 - `/query`: `{ databaseName, tableName, filters, orderBy }`.
 - `/query-by-id`: `{ databaseName, tableName, id }`.
@@ -363,7 +387,7 @@ Prefer SQL endpoints. They share the parser and executor with the engine tests.
 | Code | Action |
 | --- | --- |
 | `CADB0502`, `CADB0504`, `CADB0505` | Replay the whole transaction from a new `/start-transaction`. |
-| `CADB0509` | Send the same commit or rollback again for the same `txnIdPT`/`txnIdCounter`. |
+| `CADB0509` | HTTP 500. Send the same commit or rollback again for the same `txnIdPT`/`txnIdCounter`. Do not replay the statements. For an autocommit write, check whether it was applied before you send it again. |
 | `CADB0400` | Bad input. With "Unknown transaction", a statement already failed. Start a new transaction. |
 | `CADB0403` | A column was named twice. Do not retry. |
 | `CADB0555` | `FOR UPDATE NOWAIT` met a held row. HTTP 409. The transaction ended. Do not replay automatically. |
@@ -375,6 +399,9 @@ Prefer SQL endpoints. They share the parser and executor with the engine tests.
 | `CADB0520` | Unknown prepared statement. HTTP 404. Prepare again, then replay once. |
 | `CADB0521` | Prepared-statement cap reached. HTTP 429. Close unused handles. |
 | `CADB0847` | Snapshot too old: retention removed history the read needs. HTTP 409. Do not retry the same snapshot. Use a newer timestamp or a new transaction. |
+| `CADB0849` | A write or DDL in a read-only request or transaction. HTTP 400. Use a read-write transaction. |
+| `CADB0562` | Statement timeout. HTTP 400. Autocommit rolled back; roll back an explicit transaction. |
+| `CADB0407` | `BEGIN` sent to a SQL endpoint. Use `/start-transaction`. |
 | `CADB0516` | Log in again. |
 | `CADB0517` | Missing privilege. Do not retry. |
 

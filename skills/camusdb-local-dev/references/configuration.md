@@ -6,13 +6,14 @@ https://camusdb.github.io/docs/settings-reference,
 https://camusdb.github.io/docs/key-range-sharding,
 https://camusdb.github.io/docs/runtime-cluster-settings,
 https://camusdb.github.io/docs/sql-authentication,
-https://camusdb.github.io/docs/show-variables
+https://camusdb.github.io/docs/show-variables,
+https://camusdb.github.io/docs/spill-to-disk
 
 ## Files
 
 - `camusdb init` writes `~/.camusdb/config.yml` (Windows: `%APPDATA%\camusdb\config.yml`).
-- `camusdb init` refuses to overwrite an existing file. The engine source accepts `--force` or
-  `-f` to overwrite. The docs do not list them. Confirm with the user first; it replaces their settings.
+- `camusdb init` returns an error when the file exists. `camusdb init --force` overwrites it.
+  Confirm with the user first; it replaces their settings.
 - `CAMUS_HOME` moves the user config to `$CAMUS_HOME/config.yml` and data to `$CAMUS_HOME/data`.
 
 Discovery order, first match wins:
@@ -35,9 +36,7 @@ When nothing sets `data_dir`, the engine uses, in order:
 3. `~/.local/share/camusdb` (Windows: `%LOCALAPPDATA%\camusdb`)
 
 `camusdb init` writes that resolved path into `data_dir`. The Docker image uses `/data`.
-Note: the configuration and settings reference tables say `~/.camusdb/data`. The server
-installation page, the engine source, and the engine README say `$XDG_DATA_HOME/camusdb` or
-`~/.local/share/camusdb`. Check the startup banner line `Data directory: ...`.
+The first lines of the server output name the configuration file and the data directory.
 
 ## Precedence
 
@@ -79,7 +78,9 @@ Highest first:
 | `dashboard_refresh_seconds` | (none) | `2` |
 | `default_isolation_level` | (none) | `serializable` |
 | `default_transaction_locking` | (none) | `pessimistic` |
+| `transactional_ddl_enabled` | (none) | `true`; schema changes in `BEGIN` ... `COMMIT` commit and roll back with the transaction |
 | `replication_wait_deadline_ms` | (none) | `5000` |
+| `statement_timeout_ms` | (none) | `0` (no timeout) |
 | `key_range_sharding` | (none; env `CAMUS_KEY_RANGE_SHARDING`) | `false`; fixed when the cluster is created |
 | `slow_query_log_enabled` | (none) | `false` |
 | `slow_query_log_threshold_ms` | (none) | `1000` |
@@ -87,26 +88,37 @@ Highest first:
 | `index_usage_enabled` | (none) | `true` |
 | `engine_metrics_enabled` | (none) | `true` |
 | `query_result_cache_enabled` | (none) | `true` |
-| `spill_enabled` | (none) | `false` |
+| `spill_enabled` | (none) | `true` |
 | `kahuna.*` | (none) | baseline for the mode; unknown keys fail startup |
 
 The full table, with every tuning key, is at https://camusdb.github.io/docs/configuration.
 
 ## Notes on specific keys
 
-- `memory_profile: dev` fixes caches at about 96 MiB on any machine. `prod` sizes them to
-  about 16% of memory. `dev` is slower once the working set exceeds the cache.
+- `memory_profile: dev` fixes caches at about 96 MiB on any machine. `prod` sizes them from
+  memory: the block cache is 10% of machine memory (up to 2 GiB), and the actor caches come from
+  6.25% of the managed heap. From a 2 GiB heap, one actor can cache up to four even shares, so the
+  actor caches together can reach four times that budget. `dev` is slower once the working set
+  exceeds the cache. Explicit `kahuna.max_bytes_per_actor` and `kahuna.max_entries_per_actor` win.
 - The docs and the engine disagree on the GC under `dev`. The configuration docs say
   `memory_profile` changes only the four cache sizes, and the server GC stays the default until you
   set `DOTNET_gcServer=0`. The engine source also switches a `dev` node to workstation GC: the
   server starts itself again as a child process with `DOTNET_gcServer=0`, unless you set
   `DOTNET_gcServer` yourself. Check the startup banner line `Memory profile: ...`, which names
   the GC.
+- The shipped server turns off .NET dynamic GC adaptation. With `DOTNET_GCDynamicAdaptationMode=1`,
+  server GC, and short write batching cycles, the server logs a startup warning. To run with
+  adaptation, set `kahuna.key_value_write_precise_wake: false` and keep
+  `kahuna.key_value_write_post_completion_hold_ms` at `1` or higher.
+- A standalone node sends write batches with no hold and no linger:
+  `kahuna.key_value_write_post_completion_hold_ms` and `kahuna.key_value_write_linger_ms` default
+  to `0` standalone and `1` in cluster mode. A one-node cluster keeps the cluster defaults. A node
+  short of CPU at high concurrency can set both to `1`. Explicit values win in either mode.
 - `key_range_sharding` selects the routing mode. Hash routing is the default. `CAMUS_KEY_RANGE_SHARDING`
-  accepts `true` or `1`. Choose the mode before you create data:
+  accepts `1`, `true`, `0`, or `false`. Choose the mode before you create data:
   - The cluster records its mode the first time a node of a new cluster starts.
   - A node with no value follows the record. `SHOW VARIABLES` shows the source `cluster`.
-  - A node set to the other mode refuses to start with `CADB0600` and exits with code `1`.
+  - A node set to the other mode does not start. It logs `Startup failed` and exits with code `1`.
   - To change mode, dump the data and reimport it into a new cluster.
 - `peers` lists the Raft addresses of the other nodes. Never list the node's own
   `raft_host:raft_port`; startup fails with `InvalidConfig`.
@@ -114,10 +126,18 @@ The full table, with every tuning key, is at https://camusdb.github.io/docs/conf
   settling. It is separate from the lock-conflict cap, and it is a runtime setting.
 - With no gRPC or Raft certificate, gRPC is plaintext HTTP/2. That suits local development.
 - `grpc_tls_enabled: false` forces plaintext gRPC even when a certificate is set.
+- On a standalone node with `https_certificate` set, the HTTP port and a plaintext gRPC port
+  answer each request with a `307` redirect to the HTTPS port, also from loopback and with auth
+  off. gRPC clients do not follow it. To use gRPC there, set `grpc_certificate` and connect to the
+  gRPC port with `https://`.
 - `http3_enabled: true` needs `https_certificate` and a QUIC library. It is off by default.
 - Other environment variables the server reads: `CAMUS_THREADPOOL_MIN_THREADS`,
   `CAMUS_LOG_LEVEL`, `CAMUS_LOG_LEVEL_KAHUNA`, `CAMUS_LOG_LEVEL_KOMMANDER`,
   `CAMUS_LOG_LEVEL_GRPC`, `CAMUS_LOG_FILTERS`. `DOTNET_gcServer` is a .NET runtime setting.
+- The server logs each transaction commit and rollback at `Debug` under
+  `CamusDB.Core.Transactions.KvTransactionsManager`. The development settings hide these lines. To
+  see them, start the server with
+  `CAMUS_LOG_FILTERS=CamusDB.Core.Transactions.KvTransactionsManager=Debug`.
 
 ## Storage backends
 
@@ -174,11 +194,14 @@ inline_triggers_enabled: true
 - Restart after a change. Use the same value on every node (cluster scope).
 - Turning a feature off blocks new definitions only. Existing functions still run, and existing
   triggers still fire.
-- Budget keys (all restart only): `inline_function_call_timeout_ms` (`1000`),
+- Budget keys (restart only): `inline_function_call_timeout_ms` (`1000`),
   `inline_function_allocation_limit_bytes` (16 MiB), `inline_function_array_limit` (`1048576`),
   `inline_function_source_limit_bytes` (`65536`), `inline_function_compile_timeout_ms` (`10000`,
   node), `inline_function_compile_concurrency` (`2`, node), `max_inline_functions_per_database`
   (`256`).
+- `max_inline_definitions_per_user_per_minute` (`60`) is a runtime setting. It limits the inline
+  `CREATE [OR REPLACE] FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp` statements of one user who
+  is not a superuser, per minute on a node. The next one returns `CADB0848`.
 - Inline bodies run inside the server process. Configure a process heap hard limit as the memory
   backstop.
 - Use the `camusdb-csharp-extensions` skill for the SQL and the C# rules.
@@ -190,6 +213,7 @@ All are runtime settings, and a change applies to the next request.
 
 | Setting | Default | Bounds | Refusal |
 | --- | --- | --- | --- |
+| `statement_timeout_ms` | `0` (off) | Execution time of one SQL statement, cluster-wide | `CADB0562` |
 | `max_buffered_result_rows` | `1000000` | Rows in one buffered response | `CADB0556` |
 | `max_buffered_result_bytes` | `268435456` (256 MiB) | Estimated memory of one buffered response | `CADB0556` |
 | `max_statement_bytes` | `8388608` (8 MiB) | Inline SQL text sent to the parser | `CADB0557` |
@@ -202,7 +226,27 @@ All are runtime settings, and a change applies to the next request.
   (`/execute-sql-query-stream` or the gRPC query stream), or page with `LIMIT` and `OFFSET`.
 - Bound parameter values do not count toward `max_statement_bytes`. Bind the values of a large `INSERT`.
 - Retry `CADB0558` after a back-off. Autocommit statements do not count as explicit transactions.
-- There is no statement timeout and no per-client rate limit.
+- `statement_timeout_ms` applies from the next statement. A timed-out autocommit statement rolls
+  back. In an explicit transaction, roll back before you retry. A commit and schema DDL, such as an
+  index backfill, can run past the deadline. Each automatic retry of a Serializable autocommit
+  statement gets a new deadline.
+- `max_tables_per_statement` (`64`, runtime) limits the tables one statement reads, including
+  subqueries and view bodies. Over it, the statement returns `CADB0564`.
+- These limits are node resource bounds. There is no per-client rate limit.
+
+## Spill to disk
+
+Spill is on by default on the server (`spill_enabled: true`). A large sort, join, grouping, or
+`DISTINCT` works in memory until it passes `spill_threshold_rows` (`500000`) or
+`spill_threshold_bytes` (256 MiB). Then it writes temporary files under
+`{data_dir}/tmp/spill/`.
+
+- `spill_max_total_bytes` (8 GiB) caps the spill files of one node. A statement that would exceed
+  it fails. Keep that much free space next to the data of a dev node.
+- All spill keys are runtime settings with `node` scope.
+- To measure the in-memory path, set `spill_enabled: false`. With spill off, a hash-join build
+  above `hash_join_max_build_rows` or `hash_join_max_build_bytes` uses a nested-loop join.
+- The browser playground has no spill to disk.
 
 ## Inspect the resolved configuration
 
@@ -216,12 +260,20 @@ Columns: `variable`, `value`, `type`, `default`, `source`, `mutability`, `scope`
 The `LIKE` match is case-sensitive; names are lowercase. It uses the query wildcards and escapes:
 `_` matches one character, so write `SHOW VARIABLES LIKE 'ttl\_%'` for a literal underscore.
 
-- The output shows effective values, not the text of `config.yml`. A key you commented out shows
-  its default. A key that an environment variable overrode shows the override.
+- The output shows effective values, not the text of `config.yml`. A key you commented out can take
+  its value from another layer or from the node's default. A key that an environment variable or a
+  flag overrode shows the override.
+- The `default` column is the value this node uses when no layer sets the key. It can depend on the
+  mode: `initial_partitions` shows `1` on a standalone node and `3` in cluster mode.
+- The `kahuna.*` rows show the values the embedded storage engine uses. Their defaults can depend on
+  other settings, such as `memory_profile` and the machine memory. A field that the engine resolves
+  at startup, or an optional field with no default, can still show `NULL`.
+- SQL `NULL` in `value` means an unset field. It is not an empty string.
 - Secrets are masked: `bootstrap_superuser_password`, `access_token_server_key`, and `node_secret`
-  render as `********` when set, and as empty when not.
-- It does not list `mode`, `node_name`, the HTTP and internal cluster ports, `peers`,
-  `http_peers`, or the `diagnostics:` section. Read the configuration file or the startup banner.
+  render as `********` when set, and as empty when not. `kahuna.backup_mac_key_file` shows its path.
+- It omits deployment and topology keys, such as `mode`, `node_name`, the ports, and `peers`. It
+  also omits the certificate paths, such as `https_certificate`, and the `diagnostics:` section.
+  Read the configuration file or the startup banner.
 - It does not list computed values, such as the effective spill threshold. It lists the settings
   that produce them.
 - It is node-local. Run it against each node to compare a cluster.
@@ -239,12 +291,14 @@ RESET CLUSTER SETTING default_isolation_level;
 ```
 
 - A `runtime` key applies at the next statement, transaction start, or background pass. No restart.
-- A `restart` key fails with `CADB0400`, with six exceptions. The statement accepts
-  `transaction_idle_timeout_ms`, `transaction_reaper_interval_ms`,
-  `query_result_cache_default_ttl_ms`, `query_result_cache_max_entries`,
-  `query_result_cache_max_bytes`, and `query_result_cache_sweep_interval_ms`. `SHOW VARIABLES`
-  then shows the new value, but the node obeys the old value until it restarts.
-- `query_result_cache_enabled` is a `restart` key. Edit the file and restart.
+- A `restart` key fails with `CADB0400`. Edit the file and restart.
+- `transaction_idle_timeout_ms`, `transaction_reaper_interval_ms`, and the
+  `query_result_cache_*` tuning keys are runtime keys. `query_result_cache_enabled` is a `restart`
+  key.
+- A few runtime keys do not take effect at once. For example, `ttl_span_lease_ms` and
+  `ttl_span_lease_renew_interval_ms` need a restart, and a `SET CLUSTER SETTING` value does not
+  reach the REST prepared-statement keys (`rest_*`, `prepared_statement_*`,
+  `max_prepared_statement_bytes`). Set those in `config.yml`.
 - `scope = node` keys may differ through each node's `config.yml`. A cluster setting still applies
   to every node and overrides the file.
 - Values use `config.yml` spelling: lowercase booleans, plain numbers, enum tokens with
@@ -272,6 +326,14 @@ RESET CLUSTER SETTING default_isolation_level;
 - There is no default user and no default password.
 - Auth secrets are read from the environment only. Do not put them in YAML.
 - `require_tls_when_auth_enabled` is not a secret. It belongs in YAML or on the CLI.
+- The startup fails when `CAMUSDB_AUTH_TOKEN_KEY`, or a set `CAMUSDB_NODE_SECRET`, is shorter than
+  32 bytes. On a single node, the node secret is optional.
+- Do not create users while auth is off. They count as existing users, so the first start with auth
+  skips the bootstrap. Then no user is a superuser, and no warning is logged. To recover, restart
+  with auth off, drop those users, and start again with the bootstrap values. Create the other
+  users as the bootstrap superuser.
+- With auth on, a plaintext request from another host returns `CADB0519` (HTTP 400), also when it
+  carries no credential. Loopback requests are allowed.
 
 ### Auth on a multi-node cluster
 
@@ -285,8 +347,10 @@ raft_mutual_tls_enabled: true
 raft_peer_ca: /etc/camusdb/tls/ca.crt
 ```
 
-- The certificate must allow both server and client authentication. The PKCS#12 file has no password.
+- The certificate must allow both server and client authentication: the `clientAuth` extended key
+  usage, or no extended key usage. The PKCS#12 file has no password.
 - Use a CA that signs only this cluster's nodes. The node accepts every certificate it signed.
+  Revocation is not checked.
 - A new certificate takes a restart.
 - With mutual TLS on, the node-to-node gRPC services answer only a verified peer on the Raft port.
 
@@ -338,9 +402,14 @@ use the `CamusAuth` service and the `authorization` metadata key.
 ### Privileges
 
 `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP`, `ALTER`, `INDEX`, `CREATE`,
-`ALL PRIVILEGES`. Scopes: `*.*`, `db.*`, `db.table`.
+`MONITOR`, `ALL PRIVILEGES`. Scopes: `*.*`, `db.*`, `db.table`.
 
+- `CREATE TABLE` also covers views, materialized views, and sequences. `CREATE` covers inline C#
+  functions. `DROP` covers tables. Creating or dropping a database needs a superuser.
+- `MONITOR` is valid on `*.*` only. It reads node resource stats and no data. `ALL PRIVILEGES`
+  does not include it.
 - A read needs `SELECT` on every table it touches, including joins and subqueries.
+- `SELECT ... FOR UPDATE` also needs `UPDATE` on its table.
 - A write with `RETURNING` also needs `SELECT`.
 - `INSERT ... ON CONFLICT DO UPDATE` and `UPSERT` also need `UPDATE`. `ON CONFLICT DO NOTHING` needs `INSERT` only.
 - `CREATE TRIGGER` and `DROP TRIGGER` need `ALTER`. `CALL`, `SHOW EXTENSIONS`, and the `EXTENSION`
@@ -348,6 +417,11 @@ use the `CamusAuth` service and the `authorization` metadata key.
 - `TRUNCATE` needs `DELETE` and `DROP`.
 - Database lifecycle DDL and user management need a superuser.
 - `GRANT` cannot create a superuser. Only the bootstrap does.
+- `REVOKE` removes a privilege at the matching scope only. A `REVOKE` that removes nothing succeeds
+  with a warning that names the broader grant that still gives the privilege. Check the result with
+  `SHOW GRANTS FOR`.
+- `SHOW VARIABLES`, the cluster setting statements, `SHOW ENGINE STATS`, and `SHOW PARTITIONS` need
+  a superuser.
 - Grant changes apply within the 1-second authorization cache TTL. `FLUSH PRIVILEGES` is rarely needed.
 - `SHOW TABLES` and `SHOW TABLES FROM db` list only the tables the caller can reach. A database the
   caller cannot see reports `DatabaseDoesntExist`.

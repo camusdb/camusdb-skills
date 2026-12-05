@@ -48,7 +48,8 @@ kahuna:
 ## Access rules
 
 - Authentication on: every endpoint needs a superuser bearer token
-  (`Authorization: Bearer <token>`). Use HTTPS.
+  (`Authorization: Bearer <token>`). Use HTTPS (port `7141` by default). When
+  TLS is required, a token over plaintext fails, except from loopback.
 - Authentication off: the server accepts backup requests from loopback only.
   A remote caller fails with `CADB0517 InsufficientPrivilege`.
 
@@ -125,7 +126,9 @@ camus-cli -c "Endpoint=http://localhost:5096;Protocol=grpc;BackupEndpoint=http:/
   chain. A value outside coverage fails with `422 CADB0703`.
 - If an incremental's parent aged past the retention floor, the server takes a
   full backup instead. The response shows `requestedKind`, `actualKind`, and
-  `substitutionReason`.
+  `substitutionReason`. When the parent chain spans several nodes, that full
+  backup must be coordinated. On a node that is not the backup coordinator, the
+  request fails with `CADB070E`. Retry on the coordinator.
 - Every artifact is checked by size and SHA-256. Any damage fails closed with
   `CADB0706`.
 
@@ -136,8 +139,9 @@ Confirm each step with the user. A restore replaces what a server will serve.
 1. **Validate the chain** with `backup chain <leaf-guid>`. Pick `targetTimeMs`
    inside the reported range.
 2. **Restore into a fresh directory** inside `restore_root`. It must be new or
-   empty. It must not be the live `data_dir`, its `kv` or `wal` subdirectory,
-   or another job's target (`409 CADB0707`).
+   empty: a directory with files fails with `CADB0400`. A target outside
+   `restore_root`, or one that overlaps the live `data_dir`, its `kv` or `wal`
+   subdirectory, or another job's target, fails with `409 CADB0707`.
 
    ```bash
    curl -sX POST http://localhost:5095/v1/restore \
@@ -211,7 +215,8 @@ The node refuses to start with `CADB0710 PitrBootstrapFailed` when:
 - The chain cannot be resolved, or the target is outside its coverage.
 - The target is older than the leader's retention window
   (`pitr_window_seconds` plus `base_snapshot_interval_seconds`).
-- An earlier seed attempt in the same process failed.
+- An earlier seed attempt in the same process failed. After a partial seed
+  attempt, copy a new restored data root before you retry.
 
 For joins without a backup, see
 https://camusdb.github.io/docs/growing-a-one-node-cluster.
@@ -222,8 +227,10 @@ https://camusdb.github.io/docs/growing-a-one-node-cluster.
   CADB070E BackupNotCoordinator`.
 - A topology change during the backup aborts it with `503 CADB070D`. Nothing is
   published. Retry after membership is stable.
-- On a single embedded node, coordinated and full backups are effectively the
-  same.
+- On a single node, coordinated and full backups are the same operation.
+- Each manifest records `kahuna.backup_cluster_id` and the coordinator node.
+  Listings show them as `clusterId` and `coordinatorNode`. A restore fails for
+  files from another cluster or an old topology.
 
 ## Retention of backups
 
@@ -235,7 +242,10 @@ https://camusdb.github.io/docs/growing-a-one-node-cluster.
 | `kahuna.backup_gc_interval_seconds` | `3600` | Background reaper period. `0` disables it. |
 
 GC runs after each backup and on the timer. It deletes whole chains only and
-never strands a leaf. Always preview first, and ask before a real run:
+never strands a leaf. The response has `bytesReclaimed`, `retentionDeletions`
+(with a reason for each backup), and `orphanReclamations` (files in the backup
+directory that no manifest names). Always preview first, and ask before a real
+run:
 
 ```bash
 curl -sX POST 'http://localhost:5095/v1/backups/gc?dryRun=true' -H "Authorization: Bearer $TOKEN"
@@ -251,21 +261,21 @@ throughput, plus the base images that overlap the window.
 | `CADB0517` | `InsufficientPrivilege` | 403 | Not a superuser, or a remote caller with authentication off. |
 | `CADB0700` | `BackupNotConfigured` | 503 | `kahuna.backup_dir` unset. |
 | `CADB0701` | `BackupChainInvalid` | 422 | No full root, gap, broken link, or cycle. |
-| `CADB0702` | `BackupNeedsFullBackup` | 409 | Parent aged past the retention floor. Take a full backup. |
+| `CADB0702` | `BackupNeedsFullBackup` | 409 | Reserved, not returned in practice. The server takes a full backup instead. |
 | `CADB0703` | `RestorePointOutOfWindow` | 422 | `targetTimeMs` outside chain coverage. |
 | `CADB0704` | `RestoreFailed` | 500 | Failed during base copy or WAL replay. |
 | `CADB0705` | `BackupParentMissing` | 404 | `parentBackupId` does not exist. |
 | `CADB0706` | `BackupCorruptArtifact` | 422 | Artifact missing, truncated, extra, duplicated, or bad digest. |
-| `CADB0707` | `RestoreTargetConflict` | 409 | Target exists or overlaps a protected path. |
+| `CADB0707` | `RestoreTargetConflict` | 409 | Target outside `restore_root`, or overlaps a protected path. |
 | `CADB0708` | `BackupExactCheckpointUnavailable` | 409 | Backend cannot cut an exact checkpoint there. |
 | `CADB0709` | `BackupUnsupportedFormat` | 422 | Legacy or unsupported manifest format. |
 | `CADB070A` | `BackupRetryableLeadershipLoss` | 503 | Leader lost. Nothing durable applied. Retry. |
 | `CADB070B` | `BackupCancelled` | 499 | Caller cancelled. Retryable. |
 | `CADB070C` | `RemoteRestoreDisabled` | 403 | No `kahuna.restore_root`. |
 | `CADB070D` | `BackupTopologyChanged` | 503 | Topology changed. Nothing published. Retry. |
-| `CADB070E` | `BackupNotCoordinator` | 421 | Coordinated backup sent to a non-coordinator. |
+| `CADB070E` | `BackupNotCoordinator` | 421 | Coordinated backup, or an incremental whose fallback must be coordinated, sent to a non-coordinator. |
 | `CADB070F` | `BackupInsecureRoot` | 500 | Root is a symlink or group/world writable. |
-| `CADB0710` | `PitrBootstrapFailed` | - | A joining node could not seed itself from the chain. It refuses to start. |
+| `CADB0710` | `PitrBootstrapFailed` | 500 | A joining node could not seed itself from the chain. It refuses to start. |
 
 Retryable: `CADB070A`, `CADB070B`, `CADB070D`. The rest need an operator
 decision.
@@ -276,14 +286,19 @@ decision.
   then into the key/value store (Kahuna). RocksDB backs both by default.
   `kahuna.storage` and `kahuna.wal_storage` can select another engine, such as
   Solarium.
-- At startup each partition replays its log before it serves work. Proposed and
-  rolled-back entries are skipped. Committed entries are applied again if the
-  KV store lagged.
-- CamusDB loads schema metadata only after the replay reaches the KV store.
+- At startup each partition replays the committed entries that the KV store
+  does not have yet. An entry that did not commit is not applied. It stays in
+  the log until the partition leader commits or replaces it.
+- The databases open only after every partition finishes its restore.
+- Restart time grows with the entries to replay. The node log has a
+  `KeyValueRestorer` line per partition, and its `replayed` count shows the
+  size of the replay.
 - A transaction that never committed never appears as committed. A committed
   distributed transaction finishes through its durable decision record, even
   after a leader change.
-- Checkpoints let the Raft log compact, so recovery time stays bounded.
+- About 30 seconds after the first write since the last checkpoint, the
+  partition leader writes a checkpoint entry. Older log entries can then be
+  compacted, so recovery time stays bounded.
 - You do nothing for crash recovery. Never delete or edit the `kv` or `wal`
   directories under `data_dir`.
 - WAL replay restores the last committed state. To go back in time, or to

@@ -7,6 +7,8 @@ https://camusdb.github.io/docs/sequences,
 https://camusdb.github.io/docs/views,
 https://camusdb.github.io/docs/insert-select-and-ctas,
 https://camusdb.github.io/docs/sql-writes,
+https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes,
+https://camusdb.github.io/docs/sql-indexes#expression-indexes,
 https://camusdb.github.io/docs/joins-and-subqueries,
 https://camusdb.github.io/docs/csharp-extensions,
 https://camusdb.github.io/docs/time-travel-reads
@@ -18,22 +20,51 @@ upgrade on a branch or a restored copy, and inspect the objects below.
 ## Contents
 
 - Rolling upgrades
+- Schema statements in a transaction
 - Integer columns
 - LIKE patterns in stored objects
 - Operator precedence in stored objects
 - Float-to-integer casts in CHECK constraints
+- Sized casts in stored objects
 - New CHECK validation
 - Statement checks that now fail
 - Time travel past retention
-- Views as copy sources
+- Views as copy sources and write targets
 - CTE bodies in views
+- Column types of correlated aggregates in views
+- Expression indexes
 
 ## Rolling upgrades
 
 Keep every node on the same version when results must agree. During a rolling
 upgrade, nodes with mixed versions can disagree on `LIKE` matches and on
 float-to-integer rounding. A materialized view keeps its stored rows until
-`REFRESH`, so it keeps old results after the upgrade.
+`REFRESH`, so it keeps old results after the upgrade. Create an expression
+index only after every node supports expression indexes. An older node cannot
+write to one.
+
+## Schema statements in a transaction
+
+With `transactional_ddl_enabled` on, the default, DDL inside `BEGIN ... COMMIT`
+commits and rolls back with the transaction. Check the effective value with
+`SHOW VARIABLES LIKE 'transactional_ddl_enabled';` after an upgrade. A
+migration script that runs DDL in an explicit transaction then behaves this
+way:
+
+- A `ROLLBACK` also undoes the schema changes.
+- `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`,
+  `CREATE TABLE ... RELINK`, `TRUNCATE`, `REWRITE STORAGE`, and
+  `ALTER SEQUENCE ... RESTART` fail with `CADB0538`. Move them out of the
+  transaction.
+- An index build or column fill on an existing table fails with `CADB0538`
+  after other changes or writes to that table in the same transaction. Put it
+  first.
+- The transaction holds the database's DDL lock until it ends. Other DDL waits
+  and fails with `CADB0504` after 30 seconds.
+
+If the application expects DDL in a transaction to commit on its own, set
+`transactional_ddl_enabled` to `false`. Its changes then survive a later
+`ROLLBACK`. Ask the user first: the setting is cluster-wide.
 
 ## Integer columns
 
@@ -96,6 +127,13 @@ a definition if you want the new grouping.
 from zero: `CAST(2.5 AS INT64)` is 3. Stored `CHECK` expressions use the new
 rounding for later writes. Materialized views keep their values until refreshed.
 
+## Sized casts in stored objects
+
+A cast to `STRING(N)` returns the first `N` code points, and a cast to
+`BYTES(N)` the first `N` bytes. A view or `CHECK` created by a build that
+dropped the length when it saved the cast does not apply it. Recreate such a
+view or constraint to apply the length.
+
 ## New CHECK validation
 
 `CREATE TABLE` and `ADD CONSTRAINT` now refuse a non-boolean condition, an
@@ -122,6 +160,14 @@ row, even on an empty table:
   reserved, and so is `LATERAL`. Quote the name with backticks: `` `using` ``.
 - A `DROP COLUMN` or `RENAME COLUMN` of a column that an inline trigger names
   in its C# body. It fails with `CADB0530`. Drop or rewrite the trigger first.
+- A `DROP COLUMN` of a column that a `CHECK` constraint uses. It fails with
+  `CADB0530` and names the constraint. Drop the constraint first. A
+  `RENAME COLUMN` now rewrites the constraint to the new name.
+- An index key that names the same column twice, as in `(year, YEAR)`. It
+  fails with `CADB0400`, also in `CREATE TABLE`.
+- `AS OF SYSTEM TIME` in a subquery, a CTE body, or one operand of a `UNION`.
+  It fails with `CADB0409`. Put the clause once on the outer query, or wrap a
+  set operation in a derived table.
 
 Fix the script. These errors are not retryable.
 
@@ -132,11 +178,16 @@ A time-travel read that needs history that retention already pruned fails with
 result. Update recovery scripts that treat an empty result as "history gone".
 A retry at the same timestamp fails again.
 
-## Views as copy sources
+## Views as copy sources and write targets
 
 A plain view can now be the source of `CREATE TABLE ... AS SELECT` (also with
-`WITH NO DATA`), `INSERT ... SELECT`, or a materialized view body. A write to the
-view itself still fails with `CADB0525`.
+`WITH NO DATA`), `INSERT ... SELECT`, or a materialized view body.
+
+`INSERT`, `UPDATE`, and `DELETE` can now write through a simple view whose body
+reads one table, with no grouping, `DISTINCT`, `LIMIT`, set operation, or
+subquery in `WHERE`. An `UPDATE` or `DELETE` changes only the rows the view
+shows. Other views, materialized views, upserts, and joined writes still refuse
+the write (`CADB0525`, or `CADB0533` for upserts and joined writes).
 
 ```sql
 CREATE TABLE open_copy AS SELECT id, customer FROM open_orders;
@@ -166,3 +217,22 @@ A view or a materialized view body can now hold a `WITH` query.
 
 Compare `SHOW CREATE VIEW` by meaning, not by text, after you rehearse such a
 migration.
+
+## Column types of correlated aggregates in views
+
+A correlated scalar subquery with an aggregate now has the type of its result,
+such as `DATETIME` for `MAX(created_at)`. A view created on an earlier release
+can keep the old `STRING` type. If `CREATE OR REPLACE VIEW` then fails with
+`CADB0529`, drop the view and create it again. Ask the user first, and check
+for dependent views.
+
+## Expression indexes
+
+`CREATE INDEX ... ((lower(email)))` is new. Create one only after every node
+runs a version that supports it.
+
+An expression index created by an earlier build can hold wrong keys when its
+expression mixes columns of different types under a common result type, such
+as `COALESCE(i, f) / 4` with an integer `i` and a float `f`. Rebuild it with
+`DROP INDEX` and `CREATE INDEX`. Use the `Key` column of `SHOW INDEXES` to get
+the definition. Dump such tables with a `camus-dump` that reads that column.

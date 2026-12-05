@@ -10,7 +10,7 @@ https://camusdb.github.io/docs/workload-utility
 A browser workspace: schema browser, Monaco SQL editor, result grid, row editing, CSV/JSON
 export, `EXPLAIN` flow view, engine stats, variables, and backup controls.
 
-Install it as a .NET tool (needs .NET 10):
+Install it as a .NET tool (needs the .NET 10 runtime or later):
 
 ```bash
 dotnet tool install -g CamusDB.WebConsole
@@ -19,7 +19,10 @@ dotnet tool update -g CamusDB.WebConsole
 ```
 
 - It listens on `http://127.0.0.1:5164` and opens the browser. Run a statement with
-  Ctrl/Cmd+Enter; **Run script** (Alt+X) runs several statements in order.
+  Ctrl/Cmd+Enter. **Run script** (Alt+X) runs the statements in order and stops at the first
+  failure. **Stop** cancels the current statement and the rest of the script.
+- Before it runs a statement that removes data, such as `DROP TABLE` or `TRUNCATE`, the console
+  lists those statements and asks for confirmation. Confirm with the user too.
 - Options: `--endpoint` (default `http://localhost:5095`), `--database`, `--protocol rest|grpc`,
   `--user`, `--port` (`0` for a free port), `--no-browser`.
 - There is no password option. Use Configure or `CamusDB__Password`.
@@ -45,7 +48,7 @@ or use the host LAN IP. The `127.0.0.1` binding keeps the port reachable only fr
 | Setting | Env var | Notes |
 | --- | --- | --- |
 | `Endpoint` | `CamusDB__Endpoint` | REST port for `rest`, gRPC port for `grpc` |
-| `Database` | `CamusDB__Database` | Session database |
+| `Database` | `CamusDB__Database` | Session database; default `test` |
 | `Protocol` | `CamusDB__Protocol` | `rest` (default) or `grpc` |
 | `TimeoutSeconds` | `CamusDB__TimeoutSeconds` | Request timeout; default `30`, capped at `600` |
 | `MaxRows` | `CamusDB__MaxRows` | Page size and grid and export row cap; default `1000`, capped at `100000` |
@@ -56,26 +59,41 @@ or use the host LAN IP. The `127.0.0.1` binding keeps the port reachable only fr
 | `LockEndpoint` | `CamusDB__LockEndpoint` | Stop sessions from repointing the endpoint |
 | `BackupEndpoint` | `CamusDB__BackupEndpoint` | REST endpoint for backups when using gRPC or a pool |
 
-- The Configure control in the app bar changes these for the current browser session.
+- The Configure control in the app bar changes these for the current browser session. **Connect**
+  in Configure rolls back an open transaction.
+- A transaction belongs to the browser session, not to one tab. Row edits and schema dialogs run
+  inside it too.
 - Exports are capped by `MaxRows`. Use `camus-dump` for a full logical dump.
-- Right-click actions include drop table and drop database. The console asks for confirmation;
+- Right-click actions include drop table and drop database. Each **Drop** asks for confirmation;
   confirm with the user too.
 - Row edit and delete need a primary key.
-- With auth on, Administration needs a superuser.
+- With auth on, the Administration panels need a superuser. The **Node** panel also accepts a user
+  with `MONITOR` (`GRANT MONITOR ON *.* TO ops_user;`).
 
 ## Operator dashboard
 
-Open the node HTTP port in a browser: `http://localhost:5095/`. It is read-only. It runs no DML
-or DDL.
+Open the node HTTP port in a browser: `http://localhost:5095/`. It shows health and what is
+executing. It runs no DML or DDL, but its **Activity** view can stop work.
 
-- It shows node health, load, engine metrics, databases, relations, backups, slow queries,
-  configuration, and the cluster settings overlay.
-- `dashboard_enabled: false` removes it (404). `dashboard_refresh_seconds` defaults to `2`.
-- With auth off, it is loopback-only. The engine refuses others with
-  "The dashboard over the network requires authentication_enabled to be turned on".
+- Views: Overview, Activity (open transactions and running statements), Slow queries, Metrics,
+  Cluster (membership roster), Databases, Backups, and Settings (node settings and the cluster
+  settings overlay).
+- **Activity** refreshes this node every 5 seconds. It shows the whole cluster on demand.
+  Superusers see all activity; other users see their own rows.
+- In the detail drawer, **Cancel query** stops a cancellable read and leaves an explicit
+  transaction open. **Kill transaction** rolls back the transaction's writes and releases its
+  locks. Confirm with the user before a kill. `CADB0568` means the rollback is still pending.
+- The actions are `POST /v1/dashboard/queries/cancel` (`{"queryId": "..."}`) and
+  `POST /v1/dashboard/transactions/kill` (`{"transactionId": "..."}`). They need
+  `application/json` and a same-origin `Origin` (or `Sec-Fetch-Site: same-origin`). For scripts,
+  use `CANCEL QUERY` and `KILL TRANSACTION` in SQL instead.
+- `dashboard_enabled: false` removes it (404) after a restart. `dashboard_refresh_seconds`
+  (default `2`, clamped to 1 to 300) sets the top bar refresh.
+- With auth off, open it from the node with `localhost` or a loopback address. Remote callers and
+  requests with another host name get HTTP 403.
 - With auth on, `/` redirects to `/SignIn`. The session cookie is `Secure`, so use HTTPS or loopback.
-- Engine, Configuration, Slow queries, and Cluster panels need a superuser.
-- Values are node-local. Turn on `slow_query_log_enabled` to fill the slow query panel.
+- Metrics, Settings, Slow queries, and Cluster need a superuser. Databases applies your grants.
+- Values are node-local. Turn on `slow_query_log_enabled` to fill the slow query view.
 
 ## Browser playground
 
@@ -98,7 +116,8 @@ URL: https://camusdb.github.io/playground/. The tutorial page also embeds a SQL 
 - Queries use the `playground` database, with a sample library of books and authors.
 - Each statement autocommits. A script stops at the first error.
 - There is no `USE` statement.
-- No backups, no C# extensions, no inline C# compiler, and no features that need external files.
+- No backups, no spill to disk, and no other features that need files. No C# extensions and no
+  inline C# compiler.
 
 ```sql
 CREATE DATABASE lab;
@@ -131,7 +150,7 @@ Common options:
 | `--database` | required | Workload database |
 | `--protocol` | `grpc` | `grpc` or `rest` |
 | `--seed` | `1847` | Deterministic seed |
-| `--rows` | `100000` | Rows in `workload_accounts` |
+| `--rows` | `100000` | Rows over all workload tables |
 | `--tables` | `1` | Spread over `workload_accounts_00`, `_01`, ...; same for `init` and `run` |
 | `--payload-bytes` | `256` | Payload size per row |
 | `--no-auto-prepare` | `false` | Adds `MaxAutoPrepare=0` |
@@ -147,20 +166,47 @@ Run options (selection):
 | `--concurrency-sweep` | none | Closed-loop list, e.g. `1,8,16,32,64` |
 | `--read-percent` / `--write-percent` | `60` / `40` | Must sum to 100 |
 | `--duration` / `--warmup` / `--drain` | `5m` / `30s` / `10s` | Windows |
+| `--stop-after-completed` | `0` | End the measured interval after this many successful operations; `0` uses the full duration |
 | `--locking` | `optimistic` | or `pessimistic` |
-| `--isolation` | `read_committed` | or `serializable` |
-| `--workload` | `accounts` | `accounts`, `bank`, `fanout`, `append`, `rw`, `predicate`, `tokens` |
+| `--isolation` | `read_committed` | or `serializable`. Set on each write transaction, so it replaces the server default `serializable`. |
+| `--workload` | `accounts` | `accounts`, `bank`, `fanout`, `tokens`, `append`, `rw`, `predicate`, `tpch`, `tpcc` |
 | `--txn-mode` | `explicit` | For `append`, `rw`, and `predicate`: `explicit`, `autocommit`, or `pipeline` |
 | `--init-if-missing` | `false` | Seed before the run if absent |
 
 Choose a write shape by what you want to check:
 
+- `accounts` gives each worker its own rows, so a conflict makes the run invalid. On a node with
+  `--memory-profile dev`, a few `CADB0504` conflicts can occur when cached rows are evicted. Use
+  the default memory profile for measurements.
 - `bank` and `fanout` check a conserved `SUM(balance)`. `fanout` needs `--tables` of 2 or more.
 - `tokens` deletes a row and inserts its successor in one transaction, with `--tokens` rows
   (default `2000`). It checks each slot after the run.
 - `append`, `rw`, and `predicate` record `history.edn` and `elle.json`. Run the Elle checker separately.
   They also read the final state and judge it against the ledger of attempted writes.
 - `rw` and `predicate` use Elle's `rw-register` checker. `append` uses `list-append`.
+
+Two benchmark-shaped workloads load their own tables with `init --workload <kind>`. `init` and `run`
+must use the same scale and seed.
+
+| Workload | Run needs | Options | Output |
+| --- | --- | --- | --- |
+| `tpch`: the 22 TPC-H queries on eight tables, each answer checked against a reference | `--mode closed --read-percent 100 --write-percent 0` | `--tpch-scale` (`0.01`, about 86,000 rows), `--tpch-queries 1,3,6` or `1-6,14`, `--tpch-load-connections` (`8`) | `tpch.json`, `tpch-reference.json`, `tpch-mismatches.jsonl` |
+| `tpcc`: the five TPC-C transaction types in the standard mix, with consistency checks | `--read-percent 0 --write-percent 100` (the full mix) | `--tpcc-warehouses` (`1`), `--tpcc-scale` (`1`, from `0.01` to `1`), `--tpcc-load-connections` (`8`) | `tpcc.json`, `tpcc-anomalies.jsonl` |
+
+```bash
+dotnet run -c Release --project CamusDB.Workload -- init \
+  --endpoint http://127.0.0.1:5096 --database orders_bench \
+  --workload tpcc --tpcc-warehouses 1 --tpcc-scale 0.01 --rows 1000
+dotnet run -c Release --project CamusDB.Workload -- run \
+  --endpoint http://127.0.0.1:5096 --database orders_bench \
+  --workload tpcc --tpcc-warehouses 1 --tpcc-scale 0.01 --rows 1000 \
+  --mode closed --read-percent 0 --write-percent 100 --workers 4 \
+  --duration 5m --output /tmp/camus-tpcc
+```
+
+- `tpcc` fails the run on an anomaly, a failed final check, or a transaction type with no measured
+  commit. Use at least as many workers as warehouses.
+- These numbers are not TPC-H scores or a published tpmC. The workloads use different rules.
 
 ```bash
 dotnet run -c Release --project CamusDB.Workload -- run \
@@ -173,7 +219,7 @@ Other verbs:
 
 ```bash
 dotnet run -c Release --project CamusDB.Workload -- compare \
-  --baseline /tmp/base --candidate /tmp/cand --allow workers \
+  --baseline /tmp/base --candidate /tmp/cand --allow isolation \
   --require-ratio 1.10 --p99-budget-ms 250 --output /tmp/cmp
 dotnet run -c Release --project CamusDB.Workload -- baseline --runs /tmp/r1,/tmp/r2,/tmp/r3 --output /tmp/base
 dotnet run -c Release --project CamusDB.Workload -- report --output /tmp/run --metrics /tmp/server-metrics.txt
@@ -181,9 +227,16 @@ dotnet run -c Release --project CamusDB.Workload -- cleanup \
   --endpoint http://127.0.0.1:5096 --database workload --protocol grpc --confirm workload
 ```
 
-- `compare` exits `0` pass, `1` gate missed, `3` not comparable.
-- `cleanup` drops the workload database. Confirm with the user first.
+- `compare` refuses a pair whose experiment fields differ, such as the isolation or the build.
+  `--allow <field>` waives one field. Differences in `workers` and `connections` are shown but do
+  not block the comparison. It exits `0` pass, `1` gate missed, `3` not comparable, and writes
+  `comparison.md` with `--output`.
+- `baseline` needs at least three usable runs with a throughput variation of 10% or less. It exits
+  `0` established, `1` not established, `3` not comparable.
+- `cleanup` drops the workload database. Confirm with the user first. A name that does not match
+  `--confirm` exits with `2`.
 - Artifacts: `manifest.json`, `summary.json`, `summary.md`, `intervals.csv`, `errors.json`,
-  `reconciliation.json`, `run-meta.json`, `client-resources.json`.
+  `reconciliation.json`, `run-meta.json`, `client-resources.json`. Some workloads add files, such
+  as `transfer-ledger.csv`, `token-ledger.csv`, or the `tpch` and `tpcc` files above.
 - The process exits above zero when the run is invalid or reconciliation fails.
 - Do not benchmark with `memory_profile: dev`. Compare only runs with matching settings.

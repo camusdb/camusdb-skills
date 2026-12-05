@@ -1,6 +1,6 @@
 ---
 name: camusdb-local-dev
-description: Sets up and drives CamusDB for local development and testing. Covers CamusDB.Server (dotnet tool, Homebrew brew install camusdb/tap/camusdb, brew services, camusdb init, ~/.camusdb/config.yml), the camusdb/camusdb Docker image, the compose cluster (docker/local.yml), growing a one-node cluster, ports 5095/5096/7070/7141, --grpc-port, camus-cli (-c, -e, -f, --tui), the Web Console, operator dashboard, browser playground, config.yml keys (data_dir, memory_profile, key_range_sharding, kahuna.storage, Solarium, max_statement_bytes), SHOW VARIABLES, SET CLUSTER SETTING, authentication (CAMUSDB_AUTH_ENABLED, CREATE USER, CADB0516 to CADB0519), the MCP server (CAMUS_MCP_ENDPOINT, .mcp.json), load and chaos tests (camus-cli workload, Caraxes), per-PR databases with CREATE DATABASE ... BRANCH FROM, Testcontainers, .NET Aspire (AddCamusDB, AddCamusDBCluster), and the Kubernetes Operator. Use it when a developer installs, starts, configures, connects to, secures, or load-tests a local CamusDB node or cluster.
+description: Sets up and drives CamusDB for local development and testing. Covers CamusDB.Server (dotnet tool, Homebrew camusdb/tap/camusdb, Windows archive, camusdb init, ~/.camusdb/config.yml), camusdb/camusdb Docker image, the compose cluster (docker/local.yml), growing a one-node cluster, ports 5095/5096/7070/7141, camus-cli (-c, -e, -f, --tui, --read-only), the Web Console, operator dashboard, browser playground, config.yml keys (data_dir, memory_profile, key_range_sharding, kahuna.storage, spill_enabled, statement_timeout_ms), SHOW VARIABLES, SET CLUSTER SETTING, authentication (CAMUSDB_AUTH_ENABLED, CREATE USER, CADB0516 to CADB0519), the MCP server (CAMUS_MCP_ENDPOINT, .mcp.json), load and chaos tests (camus-cli workload, CamusDB.Workload, Caraxes), per-PR databases with CREATE DATABASE ... BRANCH FROM, Testcontainers, .NET Aspire (AddCamusDB, AddCamusDBCluster), and the Kubernetes Operator. Use it when a developer installs, starts, configures, connects to, secures, or load-tests a local CamusDB node or cluster.
 ---
 
 # CamusDB local development
@@ -39,7 +39,7 @@ Follow these steps in order. Skip the optional ones the user does not need.
 | --- | --- |
 | Try SQL with nothing installed | Browser playground: https://camusdb.github.io/playground/ |
 | Daily development, one node | NuGet tool `CamusDB.Server`, or Homebrew `camusdb/tap/camusdb` |
-| One node without .NET installed | Homebrew (runtime included) or Docker image `camusdb/camusdb:latest` |
+| One node without .NET installed | Homebrew or the Windows archive (runtime included), or Docker image `camusdb/camusdb:latest` |
 | Raft, failover, multi-node behavior | `docker compose -f docker/local.yml up --build` in the engine repo |
 | Develop an app against a 3-node cluster | Aspire `AddCamusDBCluster` (see `references/local-cluster.md`) |
 | Grow from one node to three | Start in cluster mode (see `references/local-cluster.md`) |
@@ -60,26 +60,30 @@ docker run --rm -p 5095:5095 -p 5096:5096 -v camus-data:/data --name camusdb cam
 curl --fail http://localhost:5095/health                   # check the node
 ```
 
+- On Windows without .NET, extract a `-win-x64.zip` release archive and run `.\CamusDB.exe` in PowerShell.
+- `/health` answers before the storage is ready. Retry the first statement for a few seconds.
 - With no configuration file, `camusdb` uses built-in defaults. `camusdb init` writes a starter
-  `~/.camusdb/config.yml` (Windows: `%APPDATA%\camusdb\config.yml`). It refuses to overwrite a file.
+  `~/.camusdb/config.yml` (Windows: `%APPDATA%\camusdb\config.yml`). It refuses to overwrite a
+  file; `camusdb init --force` does, so ask first.
 - The Homebrew service has its own configuration and data under `$(brew --prefix)/var/camusdb`.
   It does not read the foreground command's user configuration.
 - `CAMUS_HOME` relocates the user configuration and the default data directory.
 - `camusdb --version` prints only the version line, so a script can read it.
 - Do not edit `CamusDB/Config/config.yml` in a source checkout; a pull can replace it.
 
-Read `references/installation.md` for updates, file locations, and logs.
+Read `references/installation.md` for updates, the Windows archive, file locations, logs, and
+Testcontainers.
 
 ## Other ways to run CamusDB
 
 - Testcontainers: `CamusDB.Testcontainers` starts a standalone server in Docker from test code.
-  `CamusDB.Testcontainers.Xunit` and `CamusDB.Testcontainers.XunitV3` add fixtures. Host ports are
-  random, so read addresses after `StartAsync`. Choose an image that has the features under test.
-  https://camusdb.github.io/docs/testcontainers
+  `CamusDB.Testcontainers.Xunit` and `CamusDB.Testcontainers.XunitV3` add fixtures. Version 0.18.0
+  uses the image `camusdb/camusdb:0.19.0` by default. Host ports are random, so read addresses after
+  `StartAsync`. https://camusdb.github.io/docs/testcontainers
 - .NET Aspire: `CamusDB.Aspire.Hosting` runs a standalone container (`AddCamusDB`) or a local cluster
   (`AddCamusDBCluster`, three nodes by default) from the AppHost, and creates the declared databases.
   `CamusDB.Aspire.Client` and `CamusDB.Aspire.EntityFrameworkCore` register the driver or an EF Core
-  context in a service. https://camusdb.github.io/docs/aspire
+  context in a service. Packages 0.19.0 need Aspire 13.6.5 or later. https://camusdb.github.io/docs/aspire
 - Kubernetes Operator: an early-stage operator, installed from a Helm chart, runs a `CamusDBCluster`
   resource. It needs TLS. Do not use it for local development. https://camusdb.github.io/docs/kubernetes-operator
 
@@ -104,11 +108,14 @@ camus-cli -c "Endpoint=http://localhost:5095;Database=app;Protocol=rest"
 camus-cli app -e "SELECT COUNT(*) FROM users" --format json
 camus-cli app -f schema.sql   # stops at the first error, exit status 1
 camus-cli app --tui           # full-screen catalog, editor, and results
+camus-cli app --read-only     # the shell refuses writes; use it to inspect shared data
 ```
 
 Key rules:
 
-- `use <db>` and `source <file>` are shell commands, not server SQL. `use` never creates a database.
+- `use <db>`, `source <file>`, `\d [name]`, `\l`, and `\export` are shell commands, not server SQL.
+  `use` never creates a database.
+- `--read-only` is a guard in the shell, not a security boundary. Use read-only grants for that.
 - End a query with `\G` for vertical output.
 - `-f` and `-e` together run the file first, then the `-e` SQL.
 - With `--format json` or `yaml`, only rows go to stdout. Messages go to stderr.
@@ -116,7 +123,7 @@ Key rules:
 - Server-level statements work with no database selected: `CREATE DATABASE`, `SHOW DATABASES`,
   `SHOW TABLES FROM`, `CREATE USER`, `GRANT`, `SHOW BRANCHES FROM`, `SHOW ANCESTORS FROM`.
 
-Read `references/camus-cli.md` for every flag, meta command, and environment variable.
+Read `references/camus-cli.md` for every flag, shell command, TUI key, and environment variable.
 
 ## Configure the node
 
@@ -143,9 +150,11 @@ slow_query_log_enabled: true
 - Use `memory_profile: dev` when the node shares a laptop with the app. It is not a server setting.
 - Choose the routing mode before you create data. `key_range_sharding` is fixed when the cluster
   is created. Hash routing is the default. A node with no value follows the recorded mode. A node
-  set to the other mode refuses to start with `CADB0600`. To change mode, dump and reimport into a
-  new cluster.
+  set to the other mode does not start (`Startup failed`, exit code 1). To change mode, dump and
+  reimport into a new cluster.
 - `key_range_sharding` has no CLI flag. Set it in YAML or with `CAMUS_KEY_RANGE_SHARDING=true`.
+- Spill to disk is on by default. Large sorts and joins write temporary files under `data_dir`,
+  up to `spill_max_total_bytes` (8 GiB) per node.
 - `kahuna.storage` and `kahuna.wal_storage` accept `memory`, `sqlite`, `rocksdb`, and `solarium`.
   Choose them before you create data. Solarium and RocksDB do not read each other's files.
 - Inline C# functions and triggers are off by default. `inline_functions_enabled` and
@@ -157,9 +166,10 @@ slow_query_log_enabled: true
 SHOW VARIABLES LIKE 'memory_%';
 ```
 
-The `source` column shows `default`, `config`, `env`, `cli`, or `cluster`. It does not list
-`mode`, `node_name`, ports, or `peers`; read the file or the startup banner for those. Read
-`references/configuration.md` for defaults, flags, and validation errors.
+The `source` column shows `default`, `config`, `env`, `cli`, or `cluster`. The `default` column
+is this node's default, which can depend on the mode. It does not list `mode`, `node_name`, ports,
+`peers`, or certificate paths; read the file or the startup banner for those. Read
+`references/configuration.md` for defaults, flags, spill, logs, and validation errors.
 
 ## Change settings at runtime
 
@@ -174,12 +184,12 @@ RESET CLUSTER SETTING max_mutations_per_transaction;
 ```
 
 - A `restart` key, such as `data_dir` or any `kahuna.*` key, fails with `CADB0400`. Edit the file and restart.
-  Six `restart` keys are accepted but apply only after a restart (see `references/configuration.md`).
 - An invariant break across two fields fails with `CADB0600` `InvalidConfig`.
 - `RESET` removes the overlay. Each node falls back to its own local value.
 - `SHOW VARIABLES` is node-local. Run it on every node to confirm a fleet change.
 - Per-request limits such as `max_statement_bytes` are runtime settings. A value of `0` or less
-  disables one. Read `references/configuration.md` for the list and the error codes.
+  disables one. `statement_timeout_ms` is off (`0`) by default; a statement over it returns
+  `CADB0562`. Read `references/configuration.md` for the list and the error codes.
 
 ## Enable authentication
 
@@ -205,9 +215,11 @@ SHOW GRANTS FOR app;
 ```
 
 - Startup fails with an empty user catalog and no bootstrap values.
+- Do not create users while auth is off. They make the catalog non-empty, so the bootstrap is
+  skipped and no user is a superuser. To recover, see `references/configuration.md`.
 - A node with auth on and at least one peer also needs `raft_mutual_tls_enabled: true` and
   `raft_peer_ca`. Otherwise it refuses to start. A one-node setup does not need them.
-- Credentials over plaintext are refused (`CADB0519`), except from loopback.
+- Plaintext requests from another host are refused (`CADB0519`). Loopback is exempt.
 - A token lives 15 minutes by default. Clients renew from `expiresAtUnixMs`.
 - Prefer `CAMUS_PASSWORD` or the prompt to `-p secret` on a shared host.
 
@@ -216,7 +228,7 @@ SHOW GRANTS FOR app;
 | `CADB0516` | Not authenticated: missing, wrong, expired, or revoked credentials | Log in again or fix the credentials |
 | `CADB0517` | Authenticated, but a privilege is missing on a touched table | `GRANT` the privilege, including joined tables |
 | `CADB0518` | Login rate limit, or the limit on concurrent password verifications | Wait, then retry |
-| `CADB0519` | Credentials over plaintext while TLS is required | Use `https://`, or connect from loopback |
+| `CADB0519` | Plaintext request from another host while TLS is required | Use `https://`, or connect from loopback |
 
 Read `references/configuration.md` for the Docker and TLS details of auth.
 
@@ -246,12 +258,12 @@ Register it in the client. This block is the generic form (Claude Code reads it 
 }
 ```
 
-- Always set `CAMUS_MCP_ENDPOINT`. The docs and the camusdb-mcp source disagree on its default.
+- `CAMUS_MCP_ENDPOINT` defaults to `http://localhost:5095`. Pair `https://` with port `7141`.
 - Point the agent at a branch, not at the source database: `CREATE DATABASE app_agent BRANCH FROM app;`.
 - With auth on, add `CAMUS_MCP_USER` and `CAMUS_MCP_PASSWORD`, and grant only `SELECT` for a read-only agent.
-- `select_query` accepts only `SELECT`, `SHOW`, and `DESCRIBE`. It rejects row-locking reads such as
-  `FOR UPDATE`. `create_database`, `create_table`, and `insert_rows` can write.
-- Diagnostic tools such as `get_slow_queries` read server statistics. Most need a superuser with auth on.
+- `select_query` accepts `SELECT`, `SHOW`, `DESCRIBE`, and `WITH` reads. It rejects writes and
+  row-locking reads such as `FOR UPDATE`. `create_database`, `create_table`, and `insert_rows` write.
+- Each tool call runs in autocommit mode. Diagnostic tools mostly need a superuser with auth on.
 
 Read `references/mcp-server.md` for Codex and Cursor setup, all variables, and the tool list.
 
@@ -282,15 +294,17 @@ camus-cli workload run bank --database demo --concurrency 8 --duration 120
 ```
 
 Workloads are `bank`, `northwind`, `factory`, `tpcc`, and `tpcb`. For repeatable measurement with
-artifacts, compare, and baselines, use `CamusDB.Workload` from the engine source tree. Read
-`references/tools.md` for its verbs and flags.
+artifacts, compare, baselines, and the checked `tpcc` and `tpch` workloads, use `CamusDB.Workload`
+from the engine source tree. Read `references/tools.md` for its verbs and flags.
 
 ## Other tools
 
 - Web Console: `dotnet tool install -g CamusDB.WebConsole`, then
   `camusdb-webconsole --endpoint http://localhost:5095` (opens `http://127.0.0.1:5164`). A Docker image also exists.
-- Operator dashboard: open `http://localhost:5095/` in a browser. It is read-only.
-- Browser playground: real engine in WebAssembly, in memory. Queries use the `playground` database. It has no `USE`.
+- Operator dashboard: open `http://localhost:5095/` in a browser. It runs no DML or DDL, but its
+  Activity view can cancel a query or kill a transaction. Confirm with the user before a kill.
+- Browser playground: real engine in WebAssembly, in memory. Queries use the `playground` database.
+  It has no `USE` and no spill to disk.
 
 Read `references/tools.md` for details and limits.
 
@@ -314,33 +328,16 @@ Read `references/tools.md` for details and limits.
 
 ## References
 
-- `references/installation.md`: NuGet, Homebrew, and Docker install, update, file and log locations. Read before installing or upgrading a node.
-- `references/camus-cli.md`: all camus-cli flags, meta commands, history, output formats. Read before scripting the CLI.
-- `references/configuration.md`: discovery, precedence, key defaults, flags, storage backends, request limits, `SHOW VARIABLES` output, runtime settings, auth environment, Docker auth, validation errors. Read before editing `config.yml` or running `SET CLUSTER SETTING`.
-- `references/mcp-server.md`: MCP build, environment variables, Claude Code / Codex / Cursor config, tools. Read before wiring an agent.
-- `references/local-cluster.md`: when to use cluster mode, Aspire cluster, compose cluster ports, manual cluster flags, cluster sizing, growing a one-node cluster, storage health, manual range split, leadership transfer, Caraxes. Read before running more than one node.
-- `references/tools.md`: Web Console, operator dashboard, browser playground, workload utility. Read before using any of them.
+- `references/installation.md`: NuGet, Homebrew, Windows archive, and Docker install, update, file and log locations, Testcontainers. Read before installing or upgrading a node.
+- `references/camus-cli.md`: all camus-cli flags, shell commands, `--read-only`, TUI keys, history, output formats. Read before scripting the CLI.
+- `references/configuration.md`: discovery, precedence, key defaults, flags, storage backends, request limits, statement timeout, spill to disk, `SHOW VARIABLES` output, runtime settings, auth environment, privileges, validation errors. Read before editing `config.yml` or running `SET CLUSTER SETTING`.
+- `references/mcp-server.md`: MCP build, environment variables, Claude Code / Codex / Cursor config, tools, guard rules. Read before wiring an agent.
+- `references/local-cluster.md`: when to use cluster mode, Aspire cluster, compose cluster ports, manual cluster flags, cluster sizing, growing a one-node cluster, `SHOW PARTITIONS`, graceful shutdown, storage health, manual range split, leadership transfer, Caraxes. Read before running more than one node.
+- `references/tools.md`: Web Console, operator dashboard (including cancel and kill), browser playground, workload utility (`tpcc`, `tpch`). Read before using any of them.
 
-Public docs:
+Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 
-- https://camusdb.github.io/docs/intro
-- https://camusdb.github.io/docs/server-installation
-- https://camusdb.github.io/docs/camus-cli
-- https://camusdb.github.io/docs/configuration
-- https://camusdb.github.io/docs/settings-reference
-- https://camusdb.github.io/docs/show-variables
-- https://camusdb.github.io/docs/cluster
-- https://camusdb.github.io/docs/growing-a-one-node-cluster
-- https://camusdb.github.io/docs/key-range-sharding
-- https://camusdb.github.io/docs/runtime-cluster-settings
-- https://camusdb.github.io/docs/sql-authentication
-- https://camusdb.github.io/docs/mcp-server
-- https://camusdb.github.io/docs/database-branching
-- https://camusdb.github.io/docs/workload-utility
-- https://camusdb.github.io/docs/caraxes
-- https://camusdb.github.io/docs/web-console
-- https://camusdb.github.io/docs/operator-dashboard
-- https://camusdb.github.io/docs/browser-playground
-- https://camusdb.github.io/docs/testcontainers
-- https://camusdb.github.io/docs/aspire
-- https://camusdb.github.io/docs/kubernetes-operator
+- Setup: `intro`, `server-installation`, `camus-cli`, `testcontainers`, `aspire`, `kubernetes-operator`
+- Configuration: `configuration`, `settings-reference`, `show-variables`, `runtime-cluster-settings`, `spill-to-disk`, `sql-authentication`
+- Clusters: `cluster`, `growing-a-one-node-cluster`, `key-range-sharding`, `sql-inspection#raft-partitions`, `caraxes`
+- Tools: `mcp-server`, `database-branching`, `workload-utility`, `web-console`, `operator-dashboard`, `browser-playground`

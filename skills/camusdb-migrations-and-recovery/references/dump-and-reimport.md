@@ -53,7 +53,7 @@ sent to an HTTP/2 only endpoint". With authentication on outside loopback, use
 | Option | Meaning |
 | --- | --- |
 | `-t`, `--table` / `-x`, `--exclude-table` | Include or skip tables. |
-| `-w`, `--where` | Only rows matching this condition. |
+| `-w`, `--where` | Only rows matching this condition. Raw SQL: never build it from untrusted input. |
 | `--as-of` | Read every table at this instant (`-5m`, absolute UTC, or epoch ms). |
 | `--no-as-of` | Read latest data, no cross-table consistency. |
 | `--single-transaction` | One serializable snapshot at the present. Cannot combine with `--as-of`. |
@@ -62,7 +62,7 @@ sent to an HTTP/2 only endpoint". With authentication on outside loopback, use
 | `--output-directory` | One `<database>.sql` per database. Not with `-o`. |
 | `-z`, `--compress` | `gzip` or `none`. |
 | `--if-not-exists` | `CREATE TABLE IF NOT EXISTS`, for an existing schema. |
-| `--add-drop-table` | `DROP TABLE IF EXISTS` before each `CREATE TABLE`. Destructive on replay. |
+| `--add-drop-table` | `DROP TABLE IF EXISTS` and `DROP SEQUENCE IF EXISTS` before the first `CREATE`. Destructive on replay. |
 | `--create-database` | `CREATE DATABASE IF NOT EXISTS` + `USE`. Implied by `-A`. |
 | `--defer-indexes` | Secondary indexes after data. |
 | `--no-create-table`, `--no-data`, `--no-indexes` | Skip parts. |
@@ -78,13 +78,50 @@ current.
 Read the end of the dump output on standard error. `camus-dump` reports every
 value it could not render exactly.
 
-A non-finite float is written as `CAST('NaN' AS float64)`. An older `camus-dump`
-wrote `NULL` instead. Dump over gRPC, the default, when a table holds such
-values. Over REST, CamusDB.Client 0.17.1 reads the value as text, and an array
-that mixes it with numbers does not load.
+A non-finite float is written as a cast, such as `CAST('NaN' AS float64)`.
+`camus-dump` 0.18.0 and later keep these values over both protocols. An older
+version can write `NULL` instead. An older server does not accept the casts.
 
-A gRPC client built before `JSONB` support reads every `JSONB` cell as `NULL`,
-with no error. Update `camus-dump` before you dump a table with `JSONB` columns.
+Over gRPC, a `camus-dump` built before a column type existed reads that column
+as `NULL`, with no warning. For example, 0.9.5 writes `JSONB` and `NUMERIC`
+values as `NULL`. Check `camus-dump --version`, and update the tool when you
+update the server.
+
+For expression indexes, use a `camus-dump` that reads the `Key` column of
+`SHOW INDEXES`. Older versions stop with an error at an expression key.
+
+Output files are owner-only. An output path that is a symbolic link fails.
+
+## What a dump contains
+
+A dump can have these statements, in this order:
+
+1. Header comments, with the point in time of the rows.
+2. `CREATE USER IF NOT EXISTS` for exported accounts.
+3. `CREATE DATABASE IF NOT EXISTS` and `USE`.
+4. `CREATE EXTENSION` for installed extensions, and `CREATE FUNCTION` for
+   inline C# functions.
+5. `DROP TABLE IF EXISTS` and `DROP SEQUENCE IF EXISTS`, with
+   `--add-drop-table`.
+6. `CREATE SEQUENCE`, each followed by `SELECT setval(...)` for its position.
+7. Tables: `CREATE TABLE`, `CREATE INDEX IF NOT EXISTS`, then rows. With
+   `--defer-indexes`, the indexes come after the rows. Parents come first.
+8. `CREATE TRIGGER`, after all the rows, so the load fires no trigger.
+9. `GRANT` for exported accounts.
+10. `-- Dump completed`.
+
+- Views and materialized views are not in the dump. Record them with
+  `SHOW CREATE VIEW` and `SHOW CREATE MATERIALIZED VIEW` and create them again.
+- Identity and `SERIAL` sequences get their `setval` after the table's rows.
+  Sequence positions are current, not historical, even with `--as-of`. Each
+  `setval` takes about five seconds on load.
+- A `GENERATED ALWAYS AS IDENTITY` table loads with `OVERRIDING SYSTEM VALUE`,
+  so rows keep their identity values.
+- Extensions need a superuser to read. A dump by another user leaves them out
+  and warns. The extension DLLs are never in the dump.
+- `camus-dump` includes extensions from 0.16.0, and inline functions and
+  triggers from 0.18.0. With an older version, recreate them from your own
+  scripts.
 
 ## Moving data between machines
 
@@ -119,8 +156,8 @@ same revision, so users and grants start empty on the new revision.
 
 1. **Record before the move** (as a superuser): `SHOW USERS`,
    `SHOW GRANTS FOR *`, `SHOW VIEWS` + `SHOW CREATE VIEW`,
-   `SHOW MATERIALIZED VIEWS` + `SHOW CREATE MATERIALIZED VIEW`, your
-   `CREATE TRIGGER` statements, and `SHOW VARIABLES` (keep non-default values).
+   `SHOW MATERIALIZED VIEWS` + `SHOW CREATE MATERIALIZED VIEW`, and
+   `SHOW CLUSTER SETTINGS`.
 2. **Dump with the old version:**
 
    ```bash
@@ -132,14 +169,17 @@ same revision, so users and grants start empty on the new revision.
 3. **Start the new version** on the target `data_dir`. If authentication is on,
    bootstrap a superuser first. If the dump installs C# extensions, deploy the
    same extension files, list them in `extension_assemblies`, and restart first.
+   If the dump has inline functions or triggers, set
+   `inline_functions_enabled: true` and `inline_triggers_enabled: true` and
+   restart. Both are off by default.
 4. **Load in this order:**
    1. Users (`users.sql`).
-   2. Databases, tables, indexes, foreign keys, and rows.
+   2. Each database file: extensions, functions, sequences, tables, indexes,
+      rows, and triggers.
    3. Views and materialized views. Refresh materialized views.
-   4. Triggers, after the rows, so the reimport fires none.
-   5. Grants (`grants.sql`).
-   6. Cluster settings with `SET CLUSTER SETTING`.
-   7. `ANALYZE` for each table.
+   4. Grants (`grants.sql`). A grant needs its object.
+   5. Cluster settings with `SET CLUSTER SETTING`.
+   6. `ANALYZE` for each table.
 
    ```bash
    camus-cli -c "Endpoint=http://db1.internal:5095;Database=test" -f /backup/camusdb-old/users.sql
@@ -158,9 +198,8 @@ same revision, so users and grants start empty on the new revision.
 
 Do not set `kahuna.storage_revision` to an older value to reach old data.
 
-A dump carries `CREATE EXTENSION name VERSION 'version'` for each installed
-extension, but not the extension files. Reading the list needs a superuser. A
-dump by another user carries none and says so. A dump does not carry triggers.
+A trigger with no owner on the source, such as one created with
+authentication off, is owned by the user who loads the dump.
 
 ## Changing the engine, the routing mode, or the deployment
 

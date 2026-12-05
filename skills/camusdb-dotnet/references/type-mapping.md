@@ -1,7 +1,7 @@
 # CamusDB type mapping for .NET
 
 Read this file before you bind or read OID, UUID, NUMERIC, JSONB, FLOAT, DATE, DATETIME, INTERVAL, BYTES, or ARRAY values.
-Source docs: https://camusdb.github.io/docs/dotnet-driver#data-types, https://camusdb.github.io/docs/ef-core#type-mapping, and https://camusdb.github.io/docs/data-types#intervals
+Source docs: https://camusdb.github.io/docs/dotnet-driver#data-types, https://camusdb.github.io/docs/dotnet-driver#intervals, https://camusdb.github.io/docs/ef-core#type-mapping, https://camusdb.github.io/docs/dapper#intervals, and https://camusdb.github.io/docs/data-types#intervals
 
 ## SQL type to driver type
 
@@ -21,7 +21,7 @@ Source docs: https://camusdb.github.io/docs/dotnet-driver#data-types, https://ca
 | `ARRAY(T)` | `Array` (10) | `IEnumerable` of a scalar type | `object?[]` |
 | `JSONB`, `JSON` | `Jsonb` (13) | `JsonDocument`, `JsonElement`, `JsonNode`, `string` typed `Jsonb` | `GetString`, `GetValue`, `GetFieldValue<JsonElement>` |
 | `NULL` | `Null` (0) | `null`, `DBNull.Value` | `IsDBNull` |
-| `INTERVAL` (expressions only) | not documented | Bind a number with a unit; see "INTERVAL" | `GetString`: ISO-8601 text |
+| `INTERVAL` (expressions only) | none; the value travels as ISO-8601 text | `TimeSpan`, `CamusInterval`, with `CAST(@p AS INTERVAL)` in SQL | `GetInterval`, `GetTimeSpan`, `GetString` |
 
 ## Rules per type
 
@@ -35,7 +35,7 @@ Source docs: https://camusdb.github.io/docs/dotnet-driver#data-types, https://ca
 ### OID
 
 - An ObjectId is 12 bytes, written as 24 lowercase hex characters.
-- Bind it with `ColumnType.Id`. A `ColumnType.String` value is a different type.
+- Bind it with `ColumnType.Id`. The server converts a `ColumnType.String` value that it writes to or compares with an `OID` column. Text that does not parse matches no row.
 - Generate one in SQL with `GEN_ID()` or in .NET with `CamusObjectIdGenerator.Generate()` (namespace `CamusDB.Core.Util.ObjectIds`).
 - `CamusObjectIdGenerator.GenerateAsString()` returns the 24-character text.
 - An ObjectId starts with a timestamp. Avoid it as a key on a high-insert table under key-range sharding.
@@ -94,14 +94,32 @@ SELECT * FROM orders WHERE created_at > now() - INTERVAL @n DAY;
 SELECT finished_at - started_at AS duration FROM jobs;
 ```
 
-- The driver returns an interval result as an ISO-8601 string, such as `P1Y2M3DT4H5M6.5S`.
-- Zero is `PT0S`. Mixed signs stay, for example `P-1DT2H`.
+```csharp
+await using CamusCommand command = connection.CreateCamusCommand(
+    "SELECT finished - started AS duration FROM jobs WHERE finished - started > CAST(@limit AS INTERVAL)");
+command.Parameters.Add("limit", ColumnType.Null, TimeSpan.FromHours(1));
+await using CamusDataReader reader = await command.ExecuteReaderAsync();
+while (await reader.ReadAsync())
+{
+    CamusInterval duration = reader.GetInterval(0);
+}
+```
+
+- Bind a `TimeSpan` for a fixed duration and a `CamusInterval` for a calendar interval with months.
+  Both bind as ISO-8601 text. Cast the parameter in SQL: `CAST(@limit AS INTERVAL)`.
+- An interval result has `STRING` metadata. `GetString()` returns ISO-8601 text, such as `P1Y2M3DT4H5M6.5S`.
+  Zero is `PT0S`. Mixed signs stay, for example `P-1DT2H`.
+- `GetInterval()` or `GetFieldValue<CamusInterval>()` parses the months, days, and microseconds.
+- `GetTimeSpan()` or `GetFieldValue<TimeSpan>()` reads an interval with no months. A month part throws
+  `InvalidCastException`, because a month has no fixed length.
+- `CamusInterval.Parse()` and `ToTimeSpan()` do the same conversions outside a reader.
 - `CAST(i AS STRING)` and `||` give the same text.
 - A table column cannot have the `INTERVAL` type. You cannot write an interval to a column, use it as an
   array element, or keep it with `CREATE TABLE AS SELECT` or a materialized view. A regular view can return one.
 - To store an interval, cast it to `STRING`. Cast the stored text back to `INTERVAL` when you read it.
-- To pass a span as a parameter, bind a number and give it a unit (`INTERVAL @n DAY`), or multiply it
-  by an interval (`@days * INTERVAL '1 day'`).
+- To send an array of interval texts, set `ArrayElementType = ColumnType.String`.
+- In SQL, you can also bind a number and give it a unit (`INTERVAL @n DAY`), or multiply it by an interval
+  (`@days * INTERVAL '1 day'`).
 
 ### BYTES and vectors
 
@@ -139,6 +157,10 @@ SELECT finished_at - started_at AS duration FROM jobs;
 | `float[]` or `byte[]` with `IsVector(n)` | set by `IsVector` | `BYTES(n x 4)` |
 
 - Key CLR types must be `string`, `Guid`, `short`, `int`, or `long`.
+- An array property is read and written as one value. The provider does not support array defaults or seed data.
+- From EF Core 11, an array can also be mapped with `PrimitiveCollection(e => e.Tags)`. It gives the same column and translations.
+- `TimeSpan` maps to an interval in expressions only. A `TimeSpan` property on a table entity is not allowed.
+  Use `HasConversion<long>()` for ticks or `HasConversion<string>()` for text. A `ToView` or `ToSqlQuery` read model can have `TimeSpan` results.
 - Never map a `Guid` with `HasColumnType("id")`.
 - A `NUMERIC` value wider than `decimal` throws on materialization. Use a `string` property for it.
 
@@ -148,6 +170,8 @@ SELECT finished_at - started_at AS duration FROM jobs;
 - `decimal` binds as `NUMERIC`. A `string` property reads `NUMERIC` with every digit.
 - Use `CamusValue.Id`, `CamusValue.Uuid`, `CamusValue.Numeric`, `CamusValue.Jsonb`, `CamusValue.Array`, `CamusValue.Vector` for explicit types.
 - `CamusObjectIdValue` binds and reads directly after `CamusDapper.Register()`. So do the `System.Text.Json` document types.
+- After `Register()`, a `TimeSpan` or `CamusInterval` binds as interval text, and an interval result reads into either type.
+  Cast the parameter to `INTERVAL` in SQL. A result with months read into a `TimeSpan` throws `DataException`.
 
 ## HTTP and gRPC wire values
 

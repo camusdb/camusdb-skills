@@ -6,6 +6,8 @@ https://camusdb.github.io/docs/sql-writes,
 https://camusdb.github.io/docs/error-codes,
 https://camusdb.github.io/docs/recover-dropped-objects,
 https://camusdb.github.io/docs/truncate-table,
+https://camusdb.github.io/docs/sequences,
+https://camusdb.github.io/docs/database-branching,
 https://camusdb.github.io/docs/configuration,
 https://camusdb.github.io/docs/cluster#check-storage-health,
 https://camusdb.github.io/docs/wal-recovery
@@ -26,7 +28,8 @@ to confirm the target time, the affected tables, and the recovery name.
 | Branch hold lease | `branch_snapshot_hold_lease_ms` | `300000` | A live branch pins its source history. |
 
 Use `SHOW VARIABLES LIKE 'orphan_%';` to see what a node resolved, and whether
-a key can change at runtime. `kahuna.*` keys always need a restart.
+a key can change at runtime. `SHOW VARIABLES LIKE 'kahuna.%retention%';` shows
+the effective storage values. `kahuna.*` keys always need a restart.
 
 A time-travel read that needs history that retention already pruned fails with
 `CADB0847 SnapshotTooOld` (HTTP 409). It does not return missing rows or older
@@ -43,7 +46,9 @@ reclamation. Recovery works until it is actually reclaimed.
 
 Time travel reads current tables as they were at a past instant. It works for
 updated rows and deleted rows. It does not work for a dropped column, or for a
-table that was dropped and created again (new internal id).
+table that was dropped and created again (new internal id). In a branch, it
+cannot read before the fork (`CADB0850`): run the recovery in the source
+database that `SHOW ANCESTORS FROM <branch>` lists.
 
 1. Pick an absolute UTC instant just before the incident. Do not use a
    relative offset across several statements.
@@ -134,13 +139,26 @@ WHERE o.total > 100;
 ```
 
 - Place the clause after the `FROM` source (after the joins), before `WHERE`.
+  It applies to the whole statement. Subqueries and CTEs read the same
+  snapshot.
+- Write the clause once, on the outer query. In a subquery, a CTE body, or one
+  operand of a `UNION`, it fails with `CADB0409`. To read a set operation in the
+  past, wrap it in a derived table and put the clause after it:
+
+  ```sql
+  SELECT * FROM (
+    SELECT id FROM orders UNION SELECT order_id FROM refunds
+  ) AS ids AS OF SYSTEM TIME '-10m';
+  ```
+
 - Values: a negative offset (`ms`, `s`, `m`, `h`, `d`), an absolute timestamp
   (UTC if no zone), epoch milliseconds, or a bound parameter.
-- Not allowed: inside an explicit transaction, with `UPDATE`, `DELETE`, or
-  `INSERT ... VALUES`, future times, and times at or before the Unix epoch.
-  These fail with `CADB0409 InvalidAsOfSystemTime`.
-- `INSERT ... SELECT` with a historical source does work inside an explicit
-  transaction. Only the source reads the past.
+- Not allowed, with `CADB0409 InvalidAsOfSystemTime`: a historical `SELECT`
+  inside an explicit transaction (the transaction is rolled back), the clause
+  in a subquery of `UPDATE`, `DELETE`, or `INSERT`, a positive offset, future
+  times, and times at or before the Unix epoch.
+- `INSERT ... SELECT` and CTAS take the clause on their outer source query. They
+  also work inside an explicit transaction. Only the source reads the past.
 
 ## Recipe 2: a dropped table
 
@@ -156,7 +174,10 @@ SELECT * FROM orders_recovered LIMIT 10;
 - `SHOW ORPHAN TABLES` needs a current database. Columns: `id`, `kind`,
   `former_name`, `dropped_at`, `expires_at`.
 - `kind` is `dropped table` for a drop and `retired contents` for a truncate.
+  The contents that a materialized view refresh replaced are not listed.
 - The orphan id is opaque. Copy it exactly.
+- Run `CREATE TABLE ... RELINK TO` in autocommit. Inside `BEGIN ... COMMIT` it
+  fails with `CADB0538`.
 - The recovered table keeps rows, indexes, primary key, unique and check
   constraints, and column definitions. It loses foreign keys. Add them back:
 
@@ -168,6 +189,12 @@ SELECT * FROM orders_recovered LIMIT 10;
 - To get the original name back, confirm with the user, then rename:
   `ALTER TABLE orders_recovered RENAME TO orders;`. This fails with
   `CADB0013` if a table named `orders` exists.
+- A regular `DROP TABLE` keeps the table's owned sequences (identity and
+  `SERIAL` columns) with the orphan. A new table with the same name gets a
+  sequence with a suffix, such as `tickets_ticket_no_seq1`.
+- In the current release, after a relink, an insert that leaves out the
+  identity column fails with `CADB0301`. Test the insert path before you put
+  the table back in service.
 
 ## Recipe 3: a dropped database
 
@@ -186,7 +213,9 @@ SHOW TABLES;
 - Ids are never reused. If a new `sales` already exists, the old one is still
   recoverable under another name, such as `sales_before_migration`.
 - To restore the original name, confirm with the user, then
-  `RENAME DATABASE sales_recovered TO sales;` once the name is free.
+  `RENAME DATABASE sales_recovered TO sales;` once the name is free. Rename
+  when no application uses the database. An open transaction that sends its
+  next statement with the old name gets `CADB0010` and is rolled back.
 
 ## Recipe 4: a truncated table
 
@@ -194,18 +223,32 @@ SHOW TABLES;
 
 ```sql
 SHOW ORPHAN TABLES;
-CREATE TABLE orders_before_truncate RELINK TO 'A0';
+CREATE TABLE orders_before_truncate RELINK TO '1~retired';
 ```
 
+- New truncate records have an id with a `~retired` suffix, such as
+  `1~retired`. Records from an earlier version can have a bare id. Use the id
+  exactly as listed.
+- If the table is later dropped with a regular `DROP TABLE`, the drop adds a
+  separate `dropped table` record. Each record relinks its own rows while it
+  is in retention.
 - The live table is untouched. It keeps rows written after the truncate.
 - Time travel to before the truncate fails with `CADB0537
   SnapshotPrecedesContentsGeneration`. Read the relinked table instead.
 - Only the latest truncate cut is known. After several truncates, every
   snapshot before the last cut is refused.
 - A dependent materialized view keeps stale rows until
-  `REFRESH MATERIALIZED VIEW`.
+  `REFRESH MATERIALIZED VIEW`. To empty a materialized view, use
+  `REFRESH MATERIALIZED VIEW ... WITH NO DATA`. `TRUNCATE` on it fails with
+  `CADB0525`.
 - `TRUNCATE ... RESTART IDENTITY` resets only sequences owned by the table's
-  identity or serial columns.
+  identity or serial columns. If the restart fails after the table is empty,
+  CamusDB lists the sequences it could not restart. Run
+  `ALTER SEQUENCE ... RESTART` on them.
+- A row-level TTL job that started before the truncate stops. It deletes no
+  rows from the retired or the new contents.
+- `camus-cli` 0.18.4 and earlier sent `TRUNCATE` outside an open transaction, so
+  a later `ROLLBACK` did not restore the rows. Recover them with `RELINK`.
 - After refilling, run `ANALYZE`. Old statistics are ignored.
 
 ## Recipe 5: outside every in-engine window
@@ -257,6 +300,14 @@ authentication on, the caller must be a superuser. With it off, the endpoint
 accepts loopback calls only. Automatic splits stay the normal way to handle growth. See
 https://camusdb.github.io/docs/key-range-sharding#split-a-range-manually.
 
+## Forced drops
+
+`DROP TABLE ... FORCE` removes the table and frees its name at once. Its rows
+and index entries are purged in the background, and the purge resumes after a
+restart or a schema leader change. `DROP TABLE` in a branch works the same way.
+Neither creates an orphan. Truncate records of the table stay recoverable for
+their retention window. `DROP DATABASE ... FORCE` waits for its purge.
+
 ## Preventive habits
 
 - Use plain `DROP` first. Use `FORCE` later, only when nobody needs the data.
@@ -267,14 +318,21 @@ https://camusdb.github.io/docs/key-range-sharding#split-a-range-manually.
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| `CADB0409` | `InvalidAsOfSystemTime` | Bad timestamp form, future time, or used inside an explicit transaction. |
-| `CADB0510` | `OrphanNotFound` | Unknown orphan id, already recovered, or already reclaimed. |
+| `CADB0409` | `InvalidAsOfSystemTime` | Bad timestamp form, positive offset, future time, a clause in a subquery or CTE, or a historical `SELECT` inside an explicit transaction. |
+| `CADB0510` | `OrphanNotFound` | Unknown or reclaimed orphan id. |
 | `CADB0012` | `DatabaseAlreadyExists` | `CREATE DATABASE ... RELINK TO` target name is taken. |
 | `CADB0013` | `TableAlreadyExists` | `CREATE TABLE ... RELINK TO` target name is taken. |
 | `CADB0537` | `SnapshotPrecedesContentsGeneration` | Time travel before a truncate cut. |
+| `CADB0850` | `SnapshotPrecedesBranchFork` | Time travel in a branch before its fork. Query the source database. |
 | `CADB0847` | `SnapshotTooOld` | Retention pruned history the read needs. HTTP 409. Do not retry the same timestamp. Choose a newer one, or begin a new transaction. |
-| `CADB0538` | `StatementNotAllowedInTransaction` | `TRUNCATE` inside `BEGIN`. |
+| `CADB0538` | `StatementNotAllowedInTransaction` | `TRUNCATE` or `CREATE TABLE ... RELINK` inside `BEGIN`. |
+| `CADB0525` | `ViewNotUpdatable` | `TRUNCATE` of a view or a materialized view. |
 | `CADB0530` | `DependentObjectsExist` | `TRUNCATE` or `DROP` of a referenced parent. |
 | `CADB0534` | `ConcurrentSchemaChange` | Lost a race with another truncate. Retryable. |
 | `CADB0517` | `InsufficientPrivilege` | `TRUNCATE` needs both `DELETE` and `DROP` on the table. |
 | `CADB0837` | `StorageCorrupted` | The store reports damage. Not retryable. Never read it as an empty result. |
+
+An orphan that was already recovered can fail with `CADB0510`, or with
+`CADB0012` or `CADB0013`. The docs pages do not agree on the code. After any of
+these errors, check `SHOW TABLES` or `SHOW DATABASES` and `SHOW ORPHAN ...`
+before you try again.

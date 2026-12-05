@@ -178,6 +178,19 @@ Some checks still wait for values: parameters, some function argument types,
 - A global aggregate (an aggregate without `GROUP BY`) refuses a bare input column
   in `ORDER BY`. An output alias, an aggregate expression, or a position is
   accepted, and the single row is not sorted.
+- In a grouped query, an `ORDER BY` expression that is in neither the select list
+  nor `GROUP BY` fails with `CADB0400`. Select the value and sort by its alias.
+- `ORDER BY` cannot name a scalar-subquery column by its position, nor a correlated
+  subquery column by its alias (`CADB0400`). The alias of an uncorrelated subquery
+  column works. For a correlated one, sort a derived table:
+
+```sql
+SELECT * FROM (
+  SELECT id, (SELECT COUNT(*) FROM robots o WHERE o.year < r.year) AS older
+  FROM robots r
+) AS t ORDER BY older;
+```
+
 - `LIMIT` and `OFFSET` counts are nonnegative integers. A negative literal fails at
   bind. A negative parameter fails when the clause is read. Both give `CADB0400`.
   The rule also covers nested queries, `SELECT` without `FROM`, and `UPDATE` or

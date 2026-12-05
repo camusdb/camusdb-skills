@@ -16,6 +16,11 @@ https://camusdb.github.io/docs/storage-layout,
 https://camusdb.github.io/docs/comment-on,
 https://camusdb.github.io/docs/databases,
 https://camusdb.github.io/docs/data-types,
+https://camusdb.github.io/docs/views,
+https://camusdb.github.io/docs/materialized-views,
+https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes,
+https://camusdb.github.io/docs/recover-dropped-objects,
+https://camusdb.github.io/docs/distributed-schema,
 https://camusdb.github.io/docs/csharp-extensions (trigger dependencies).
 
 ## Databases
@@ -65,8 +70,8 @@ Inline constraints inside the parentheses:
 
 ```sql
 PRIMARY KEY (col [, ...])
-KEY index_name (col [ASC|DESC] [, ...]) [INCLUDE (col [, ...])] [COMMENT 'text']
-UNIQUE KEY index_name (col [, ...]) [INCLUDE (col [, ...])] [COMMENT 'text']
+KEY index_name (key_part [ASC|DESC] [, ...]) [INCLUDE (col [, ...])] [COMMENT 'text']
+UNIQUE KEY index_name (key_part [, ...]) [INCLUDE (col [, ...])] [COMMENT 'text']
 INVERTED INDEX index_name (jsonb_col) [COMMENT 'text']
 CONSTRAINT name CHECK (predicate)
 CHECK (predicate)
@@ -95,6 +100,11 @@ Rules:
 
 - A primary key is mandatory (`CADB0400`).
 - Primary key columns are always `NOT NULL`.
+- An `UPDATE` cannot change a primary key column (`CADB0400`: "delete the row
+  and insert it with the new key"). Choose key values that never change.
+- A key that names one column twice, in any letter case, fails with
+  `CADB0400`. This covers `PRIMARY KEY`, `KEY`, `UNIQUE KEY`, `CREATE INDEX`,
+  and `ADD INDEX`. Key column names ignore case.
 - Use `KEY` or `UNIQUE KEY` for an inline index. The docs show no inline
   `INDEX name (...)` form.
 - For a multi-column unique rule, use `UNIQUE KEY name (a, b)` or
@@ -108,6 +118,11 @@ Rules:
 - `COMMENT`, `USING`, `LATERAL`, and the type keywords are reserved. Quote a
   table or column with such a name: `` `using` ``.
 - `INTERVAL` is not a column type. Store interval text in a `STRING` column.
+- Table and view names cannot start with `__camus_rel_`, and column names
+  cannot start with `__camus_col_` (`CADB0400`).
+- One name space holds tables, views, and sequences. The error names the kind
+  of the existing object: `CADB0013` for a table, `CADB0524` for a view,
+  `CADB0542` for a sequence.
 
 ### CREATE TABLE AS SELECT
 
@@ -119,22 +134,35 @@ CREATE TABLE empty_copy AS SELECT * FROM robots WITH NO DATA;
 CTAS adds its own generated primary key column. It copies no index,
 constraint, default, comment, setting, or foreign key. Add them afterwards.
 CTAS cannot store an `INTERVAL` projection. Cast it to `STRING` in the query.
+A parameter in the select list gives its column the type of the bound value. A
+`NULL` parameter makes a `STRING` column. Write `CAST(@p AS FLOAT64)` to fix
+the type.
 
 ## Defaults
 
 ```sql
 DEFAULT (0)
 DEFAULT ('pending')
+DEFAULT (1 + 2)             -- evaluated once; SHOW CREATE TABLE shows DEFAULT(3)
 DEFAULT (gen_id())          -- OID
 DEFAULT (gen_uuid_v4())     -- UUID / GUID
 DEFAULT (gen_uuid_v7())     -- UUID / GUID
 DEFAULT (nextval('seq'))    -- INT64
-DEFAULT (now())             -- DATETIME
+DEFAULT (now())             -- DATETIME, transaction start time
+DEFAULT (clock_timestamp()) -- DATETIME, time of the insert
 DEFAULT (DATE '2026-03-15') -- DATE or DATETIME, typed literal
 ```
 
-A function default must be a bare call with no argument. A type mismatch is
-rejected. A typed literal default needs the parentheses.
+- A deterministic expression is evaluated once, when the DDL runs.
+- A volatile default must be one zero-argument call, with nothing around it.
+  `DEFAULT (random() * 10)` fails with `CADB0400`.
+- A default cannot read a column or a parameter, or hold a subquery, an
+  aggregate, a window function, or a session function such as `current_user()`.
+- A default that the column type cannot hold fails at definition time with
+  `CADB0400`.
+- A typed literal default needs the parentheses.
+- See [data-types.md](data-types.md#defaults) for `DEFAULT` in `VALUES` and in
+  `UPDATE ... SET`.
 
 ## Column storage strategies
 
@@ -157,16 +185,18 @@ ALTER TABLE docs REWRITE STORAGE INLINE;   -- back to inline, uncompressed
 ```
 
 `SET STORAGE` affects future writes only. A rewrite runs in batches of
-`large_value_rewrite_batch_rows` (200), is resumable, and can make concurrent
-writers retry with `CADB0502`. Run it in a quiet period.
+`large_value_rewrite_batch_rows` (200, at most half of
+`max_mutations_per_transaction`), is resumable, and can make concurrent
+writers retry with `CADB0502`. Run it in a quiet period, in autocommit.
 
 ## Indexes
 
 ```sql
-CREATE [UNIQUE] INDEX name ON table (col [ASC|DESC] [, ...]) [INCLUDE (col [, ...])];
+CREATE [UNIQUE] INDEX name ON table (key_part [ASC|DESC] [, ...]) [INCLUDE (col [, ...])];
+-- key_part: a column, a parenthesized expression ((lower(email))), or a function call
 
-ALTER TABLE t ADD INDEX name (col [ASC|DESC] [, ...]) [INCLUDE (...)];
-ALTER TABLE t ADD UNIQUE INDEX name (col [, ...]) [INCLUDE (...)];
+ALTER TABLE t ADD INDEX name (key_part [ASC|DESC] [, ...]) [INCLUDE (...)];
+ALTER TABLE t ADD UNIQUE INDEX name (key_part [, ...]) [INCLUDE (...)];
 ALTER TABLE t RENAME INDEX old_name TO new_name;
 COMMENT ON INDEX t.name IS 'text';
 
@@ -175,7 +205,12 @@ DROP INDEX [IF EXISTS] t.name;
 ALTER TABLE t DROP INDEX [IF EXISTS] name;
 ```
 
-- The three `DROP INDEX` forms are one statement with the same rules.
+- On a populated table, an index build reads the existing rows before queries
+  can use it. Writes continue. Schema changes on the same table wait.
+- The three `DROP INDEX` forms are one statement with the same rules. In
+  autocommit, the drop waits for live nodes to stop using the index, and a
+  background job deletes its entries. The name is free as soon as the drop
+  returns.
 - A bare `DROP INDEX name` fails with `InvalidInput`. Index names are unique per
   table, not per database. `DROP INDEX db.t.name` also fails.
 - A quoted table name that contains a dot cannot use `DROP INDEX t.name`. Use
@@ -187,19 +222,62 @@ ALTER TABLE t DROP INDEX [IF EXISTS] name;
 - `ASC` is the default direction.
 - `DESC` works on `OID`, `UUID`, `INT64`, `FLOAT64`, `FLOAT32`, `BOOL`, `DATE`,
   and `DATETIME`. `DESC` on `STRING` or `BYTES` fails with `InvalidInput`.
-- `ARRAY(T)` cannot be an index key. It can be an `INCLUDE` column.
+- `ARRAY(T)` cannot be an index key or a primary key column. It fails with
+  `CADB0400`, even on an empty table. It can be an `INCLUDE` column.
+- Key and `INCLUDE` column names ignore letter case. A key that repeats a
+  column, as in `(year, YEAR)`, fails with `CADB0400`.
 - An index spans at most 32 columns, key plus `INCLUDE`.
 - The `INCLUDE` payload is at most 4 KiB per entry.
-- An `INCLUDE` column cannot repeat a key column and takes no direction.
+- An `INCLUDE` column cannot repeat a key column and takes no direction. It
+  can have any column type.
 - A primary key takes no `INCLUDE`.
 - `UNIQUE` applies to the key columns only.
 - To change `INCLUDE`, drop the index and create it again.
 - Renaming to an existing name, or renaming a missing index, fails with
   `InvalidInput`.
-- `SHOW INDEXES FROM t` lists the indexes, including owned `~fk_` indexes.
+- `SHOW INDEXES FROM t` lists the indexes, including owned `~fk_` indexes. Its
+  `Key` column has the SQL key list, expressions included.
 - `SHOW INDEX USAGE FROM t` shows the reads and writes of each index. An index
   is a candidate to drop when `reads` and `constraint_reads` are 0 over a long
   window, and `writes` is not 0.
+
+### Expression indexes
+
+Index a computed value. Wrap each expression in parentheses. A bare function
+call also works as a key part.
+
+```sql
+CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)));
+CREATE INDEX events_kind_idx ON events ((payload ->> 'kind'), created_at);
+ALTER TABLE users ADD INDEX users_lower_name (lower(name));
+
+SELECT id FROM users WHERE lower(email) = 'alice@example.com';
+```
+
+- `CREATE INDEX`, `ALTER TABLE ... ADD [UNIQUE] INDEX`, and inline `KEY` or
+  `UNIQUE KEY` accept expressions. A key can mix expressions and columns.
+- Primary keys, GIN indexes, and `INCLUDE` lists take column names only.
+- The expression reads values of the indexed row only. Its calls must be
+  immutable built-ins. Its result needs an ordered key encoding: `doc ->> 'k'`
+  (text) works, a `JSONB` result does not.
+- A clock function, a subquery, or the time-zone form of `date_trunc`,
+  `date_part`, or `to_char` fails with `CADB0423` (`InvalidIndexExpression`).
+- Write the same expression in the query. The planner matches it in `WHERE`
+  comparisons and in `ORDER BY`. `EXPLAIN` shows `expressions=[...]`.
+- For a sized cast such as `CAST(code AS STRING(8))`, use the same length in
+  the query.
+- Expression keys have no statistics. Join lookups and streaming `GROUP BY` or
+  `DISTINCT` use column keys only.
+- A unique expression index allows many `NULL` results. Name it in an upsert
+  with `ON CONFLICT ON CONSTRAINT index_name`. `ON CONFLICT DO NOTHING` without
+  a target also checks it.
+- `DROP COLUMN` of a column that an index expression reads is refused. Drop the
+  index first.
+- In a rolling upgrade, wait until every node supports expression indexes. An
+  older node cannot write to one.
+- Rebuild an expression index from an earlier build when it uses a common
+  result type across columns of different types, such as `COALESCE(i, f) / 4`.
+  Old keys can be wrong. Use `DROP INDEX` and `CREATE INDEX`.
 
 ### GIN indexes
 
@@ -243,6 +321,9 @@ Costs:
   entry counts against the mutation limit. Over the limit, the statement fails
   with `CADB0506`. The index never leaves entries out.
 - An `UPDATE` writes only the entries that changed. A `NULL` document has none.
+- A GIN scan collects candidates up to `spill_threshold_rows` and
+  `spill_threshold_bytes`. Over either limit, the query continues as a table
+  scan.
 - Under Serializable, a GIN scan takes a range lock over each entry range it
   reads. A key that every document holds gives a large range, which blocks more
   writers.
@@ -280,9 +361,16 @@ ALTER TABLE t RENAME TO new_table_name;
 
 - `ADD COLUMN ... NOT NULL` with no `DEFAULT` fails with `CADB0301` when the
   table has rows.
-- `DROP COLUMN` fails when an index uses the column, as a key or `INCLUDE`
-  column. Drop the index first.
+- `DROP COLUMN` fails when an index uses the column, as a key, an `INCLUDE`
+  column, or an input of an index expression. Drop the index first.
 - `DROP COLUMN` of a column in a foreign key fails with `CADB0530`.
+- `DROP COLUMN` of a column that a `CHECK` reads fails with `CADB0530`, and the
+  error names the constraint. Drop the constraint first. PostgreSQL drops the
+  check for you.
+- `DROP COLUMN` of a column that a view reads fails with `CADB0530`.
+- `RENAME COLUMN` updates each `CHECK` that reads the column. The constraint
+  keeps its name. A view that reads the column keeps working, with two
+  exceptions listed in [Views](#views).
 - `DROP COLUMN` or `RENAME COLUMN` fails with `CADB0530` when a trigger names
   the column in its C# body, or maps it as a typed row. Drop or rewrite the
   trigger first. The check also counts a local variable or a string with the
@@ -290,7 +378,8 @@ ALTER TABLE t RENAME TO new_table_name;
 - `SET NOT NULL` scans the table. It fails with `CADB0301` on an existing `NULL`.
 - You cannot drop `NOT NULL` from a primary key column.
 - A rename moves no data. A rename to an existing name fails with
-  `TableAlreadyExists` or `DuplicateColumn`.
+  `CADB0013 TableAlreadyExists` or `CADB0403 DuplicateColumn`. A rename of a
+  missing column fails with `CADB0404`.
 - The docs describe no statement that changes a column type.
 
 ## ALTER TABLE: primary key and constraints
@@ -305,11 +394,13 @@ ALTER TABLE t DROP CONSTRAINT positive_price;
 ALTER TABLE t DROP CONSTRAINT employees_name_not_null;
 ```
 
+- `ADD PRIMARY KEY` on a table that has one fails with `CADB0400`.
 - `ADD CONSTRAINT ... CHECK` scans existing rows. A violating row fails the
   statement with `CADB0303`. The check is enforced before the scan starts.
 - `ADD CONSTRAINT ... FOREIGN KEY` validates existing child rows. An orphan
   fails it with `CADB0304`. Quiesce child writers, or run an orphan check after.
 - `CHECK`, named `NOT NULL`, and `FOREIGN KEY` share one name space per table.
+  A second constraint with the same name fails with `CADB0400`.
 
 Generated constraint names:
 
@@ -327,8 +418,8 @@ Allowed: comparisons, `AND`/`OR`/`NOT`, arithmetic, `BETWEEN`, `LIKE`, `ILIKE`,
 deterministic scalar functions, `CAST`, and array subscripts.
 
 Rejected with `CADB0400`: a subquery, an aggregate, a volatile function
-(`now()`, `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`), an unknown column, and
-a malformed literal regex pattern.
+(`now()`, `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`), `nextval`, an unknown
+column, and a malformed literal regex pattern.
 
 `CREATE TABLE` and `ADD CONSTRAINT` also reject these before any row is scanned:
 
@@ -339,6 +430,13 @@ a malformed literal regex pattern.
 Existing stored checks are not validated again when they load.
 
 A check whose result is `NULL` passes. Combine it with `NOT NULL`.
+
+An insert that omits a nullable column with no default reads that column as
+`NULL` in the check, also inside an expression such as `ABS(price) < 1000`.
+
+A string literal converts to the column type, as in `CHECK (d > '2020-01-01')`
+on a `DATE` column. A literal that is not a valid value of the type equals no
+value. `CHECK (u <> 'zzz')` on a `UUID` column rejects no row.
 
 A type error found only while an existing check runs rejects the row with
 `CADB0303`. Write a `CAST`. See
@@ -356,6 +454,8 @@ Stored checks after an upgrade:
   PostgreSQL precedence.
 - A float-to-integer cast in a check uses half-away-from-zero rounding for new
   writes.
+- A sized cast such as `CAST(x AS STRING(8))` in a check from an older build
+  can have lost its length. Recreate the check to apply it.
 
 ## Foreign keys
 
@@ -370,7 +470,8 @@ Stored checks after an upgrade:
 | `MATCH FULL`, `MATCH PARTIAL` | `CADB0533` |
 | `DEFERRABLE`, `INITIALLY DEFERRED` | `CADB0533` |
 | A cycle across two or more tables | `CADB0416` |
-| Parent in another database, a source branch, or a view | `CADB0415` |
+| Parent in another database or a source branch | `CADB0415` |
+| A view or a materialized view as parent or child | `CADB0415` |
 | Parent table with row-level TTL | `CADB0533` |
 
 - The referenced columns must be exactly the parent primary key columns, or
@@ -381,6 +482,9 @@ Stored checks after an upgrade:
 - Creating a foreign key needs `SELECT` on the parent. There is no
   `REFERENCES` privilege.
 - `DROP TABLE` or `TRUNCATE` of a referenced parent fails with `CADB0530`.
+- A parent primary key column cannot be updated at all (`CADB0400`). When the
+  foreign key references a unique index, an update of a referenced key fails
+  with `CADB0306`.
 - An owned `~fk_` index cannot be dropped directly. Drop the constraint.
 
 ## Sequences and identity
@@ -406,24 +510,44 @@ SHOW CREATE SEQUENCE order_no;
 | `MINVALUE n` / `NO MINVALUE` | `1` |
 | `MAXVALUE n` / `NO MAXVALUE` | none |
 | `CACHE n` | `1` |
-| `NO CYCLE` | The only cycle behavior. `CYCLE` is not supported. |
+| `NO CYCLE` | The only cycle behavior. `CYCLE` fails with `CADB0533`. |
 
-- A sequence shares the name space of tables and views (`CADB0542`).
+- A sequence shares the name space of tables and views. A name that a
+  sequence holds fails with `CADB0542`, and a name that a table holds fails
+  with `CADB0013`.
 - `nextval` works in `INSERT ... VALUES`, in column defaults used by `INSERT`,
   and in a top-level `SELECT` without `FROM`. Elsewhere it fails with
   `CADB0547`. A `SELECT` without `FROM` that is nested in another statement
   refuses it. With `WHERE`, it is refused unless the filter drops the row
-  before the call runs.
+  before the call runs. In a `CHECK`, `nextval` fails with `CADB0400`.
+- Run `setval` as one select-list item of a `SELECT` without an outer `FROM`.
+  The value can come from a subquery:
+  `SELECT setval('order_no', (SELECT MAX(no) FROM orders))`. A `NULL` value or
+  `is_called` returns `NULL` (`INT64`) and leaves the counter, `currval`, and
+  `lastval` unchanged. An empty table therefore needs no special case.
 - `COALESCE`, `IFNULL`, and `NVL` stop at the first non-`NULL` value.
   `COALESCE(1, nextval('s'))` does not advance `s`. A call that the statement
   cannot prove unreachable can reserve a value that is never used.
 - `SERIAL` and `BIGSERIAL` are both 64-bit, unlike PostgreSQL `SERIAL`.
 - A sequence on a `SMALLINT` or `INT` column keeps its own bounds. A value
-  outside the column range fails the write with `CADB0420`.
+  outside the column range fails the write with `CADB0420`, and that value is
+  used up.
+- `GENERATED ALWAYS AS IDENTITY`: omit the column or write `DEFAULT`. A
+  supplied value fails with `CADB0400` unless the insert uses an override
+  clause. `GENERATED BY DEFAULT` also takes a supplied value.
 - An identity sequence is owned by its column. `DROP SEQUENCE` on it fails
-  with `CADB0548`.
+  with `CADB0548`. So does a drop of a sequence that a column default uses.
+- A drop of the column, or `DROP TABLE ... FORCE`, removes the owned sequence.
+  A regular `DROP TABLE` keeps it with the dropped table. A new table with the
+  same name gets a sequence with a suffix, such as `tickets_ticket_no_seq1`.
+- In the current release, after `RELINK` of a dropped table, an insert that
+  omits its identity column fails with `CADB0301`.
 - `TRUNCATE ... RESTART IDENTITY` restarts owned sequences only.
-- `ALTER SEQUENCE ... RESTART` cannot run in an explicit transaction.
+- `ALTER SEQUENCE ... RESTART` cannot run in an explicit transaction
+  (`CADB0538`). An invalid `ALTER` fails with `CADB0545`.
+- In a cluster, send sequence DDL to the schema leader of the database. In the
+  current release, another node returns `CADB0504`, and a retry there fails
+  again.
 - Values have gaps and are not a strict insert order.
 
 ## Table settings and row-level TTL
@@ -463,14 +587,133 @@ ALTER TABLE logs SET (sql_stats_automatic_collection_enabled = false);
 COMMENT ON TABLE users IS 'Application users';
 COMMENT ON COLUMN users.email IS 'Unique login email address';
 COMMENT ON INDEX users.email_idx IS 'Lookup by login email';
+COMMENT ON SEQUENCE user_no IS 'Human-facing user number';
+COMMENT ON VIEW active_users IS 'Users who signed in this month';
+COMMENT ON MATERIALIZED VIEW daily_signups IS 'Refreshed nightly';
 COMMENT ON COLUMN users.email IS NULL;   -- removes the comment
 ```
 
-- Qualify a column or an index with its table.
-- The limit is 65,535 characters (`CADB0511`).
+- Qualify a column or an index with its table. A bare name fails with
+  `CADB0400`.
+- `COMMENT ON VIEW` and `COMMENT ON MATERIALIZED VIEW` need `ALTER` on the
+  object. `COMMENT ON VIEW` on a materialized view fails with `CADB0523`.
+- The limit is 65,535 UTF-16 code units. `CADB0511` names the object and the
+  length.
+- `IS ''` keeps an empty comment. `IS NULL` removes it.
 - The clause is `COMMENT 'text'`, with no `=`.
+- `SHOW CREATE TABLE` shows table, column, and index comments. `SHOW SEQUENCES`,
+  `SHOW VIEWS`, and `SHOW MATERIALIZED VIEWS` have a `comment` column.
+  `SHOW COLUMNS` has no comments.
 - No `COMMENT ON` exists for a primary key index, a constraint, a branch, or a
   function.
+
+## Views
+
+A view stores a query, not rows. The camusdb-sql skill covers view bodies and
+reads. This section covers views as schema objects.
+
+```sql
+CREATE VIEW open_orders AS
+  SELECT id, customer, total FROM orders WHERE status = 'open';
+CREATE OR REPLACE VIEW open_orders AS
+  SELECT id, customer, total, status FROM orders WHERE status = 'open';
+CREATE VIEW acme_orders AS
+  SELECT id, customer, total FROM orders WHERE customer = 'acme'
+  WITH CHECK OPTION;
+ALTER VIEW open_orders RENAME TO active_orders;
+DROP VIEW inner_v CASCADE;
+```
+
+Dependencies:
+
+- A view tracks the tables and columns it reads by internal id. A table or
+  column rename does not break it. A column rename fails when the view comes
+  from a build that did not track columns by id, or when the view's
+  `ORDER BY`, `GROUP BY`, or `HAVING` uses a name that matches a view output
+  column.
+- `DROP TABLE`, `DROP COLUMN`, and `DROP VIEW` of an object that a view reads
+  fail with `CADB0530`, and the error lists the views. Only `DROP VIEW` takes
+  `CASCADE`. A column used only in the view's `WHERE` or a subquery counts.
+- `CREATE OR REPLACE VIEW` can change the body and add columns at the end.
+  Other column changes fail with `CADB0529`. Drop and create the view instead.
+- `SELECT *` expands when you create the view. A column added later appears
+  only after `CREATE OR REPLACE VIEW`.
+- A view or a materialized view cannot be a foreign-key parent or child
+  (`CADB0415`).
+
+Writes through a view:
+
+- `INSERT`, `UPDATE`, and `DELETE` work on a view whose body reads exactly one
+  table, or one view that you can write through. The body has no aggregate,
+  `GROUP BY`, window function, `DISTINCT`, `LIMIT`, `OFFSET`, set operation, or
+  subquery in its `WHERE`. Other views, and every materialized view, fail with
+  `CADB0525`.
+- A write to a computed output column fails with `CADB0526`. An `INSERT` gives
+  each column that the view hides its default. A statement that names a hidden
+  column fails with `CADB0404`.
+- An upsert or a joined write on a view fails with `CADB0533`. Write to the
+  table.
+- Without a check option, an `INSERT` can write a row that the view does not
+  show. `WITH CHECK OPTION` (or `CASCADED`) checks this view and every view
+  below it. `WITH LOCAL CHECK OPTION` checks this view and only the views below
+  that have their own check option. A violation, or a `NULL` condition, fails
+  with `CADB0527`. A `CHECK` constraint, by contrast, lets `NULL` pass.
+
+Limits are runtime cluster settings. `0` or less turns a limit off, except
+`max_view_expansion_depth`:
+
+| Setting | Default | Error |
+| --- | --- | --- |
+| `max_view_expansion_depth` | 32 | - |
+| `max_tables_per_statement` | 64, view bodies included | `CADB0564` |
+| `max_view_expanded_relations` | 10,000 per statement | `CADB0563` |
+| `max_view_expanded_nodes` | 2,000,000 per statement | `CADB0563` |
+| `max_view_definition_bytes` | 1,048,576 per body | `CADB0563` |
+| `max_view_output_columns` | 1,600 per view | `CADB0563` |
+
+A view dependency cycle fails with `CADB0528`. Materialized views are stored
+tables: you can index them, analyze them, comment on them, and set TTL on them.
+Writes and `TRUNCATE` on a materialized view fail with `CADB0525`.
+
+## Schema changes in a transaction
+
+`transactional_ddl_enabled` is on by default. Schema statements inside
+`BEGIN ... COMMIT` then commit and roll back with the transaction's rows.
+Later statements in the transaction see the new schema at once.
+
+```sql
+BEGIN;
+CREATE TABLE order_statuses (code STRING PRIMARY KEY, label STRING);
+INSERT INTO order_statuses (code, label) VALUES ('pending', 'Pending');
+COMMIT;
+```
+
+- Supported: tables (create, drop, rename, CTAS), columns, indexes,
+  constraints, `NOT NULL`, `ALTER TABLE ... SET` and `RESET`, `SET STORAGE`,
+  views, drop or rename of a materialized view, sequences, and object
+  comments.
+- Run these in autocommit. In a transaction they fail with `CADB0538`:
+  `TRUNCATE`, `ALTER TABLE ... REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`,
+  `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and
+  `CREATE TABLE ... RELINK`.
+- `CREATE DATABASE`, `COMMENT ON DATABASE`, and `GRANT` commit separately.
+- On a table committed earlier, run each change that scans existing rows,
+  such as an index build or a column fill, before you write its rows, change
+  its schema, or take row locks on it in the same transaction. Otherwise
+  `CADB0538`. A table created in the same transaction has no such order.
+- New `CHECK`, `NOT NULL`, and foreign-key rules apply to concurrent writers
+  as soon as enforcement starts. `ROLLBACK` removes them.
+- One transaction changes the schema of one database only (`CADB0538`).
+- The first schema change takes the database's DDL lock until the transaction
+  ends. Other schema changes wait in arrival order and fail with `CADB0504`
+  after 30 seconds. Writes do not wait for this lock. Keep such transactions
+  short.
+- `COMMIT` can fail with `CADB0502` when another schema change committed in
+  the meantime. Retry from `BEGIN`. On `CADB0509`, send `COMMIT` again; do not
+  rerun the work.
+- `nextval` and `setval` are not rolled back.
+- Set `transactional_ddl_enabled` to `false` to make each schema statement in
+  a transaction commit at once.
 
 ## Drop and recover
 
@@ -482,8 +725,11 @@ DROP TABLE robots FORCE;         -- permanent, no recovery
 TRUNCATE TABLE orders RESTART IDENTITY;
 ```
 
-A table recovered with `RELINK TO` comes back without its foreign keys. Add
-them again with `ALTER TABLE ... ADD CONSTRAINT`.
+A table recovered with `RELINK TO` comes back with its rows, indexes, and
+constraints, but without its foreign keys. Add them again with
+`ALTER TABLE ... ADD CONSTRAINT`, which checks the recovered rows.
+With transactional DDL on (the default), run `CREATE TABLE ... RELINK` in
+autocommit. In a transaction it fails with `CADB0538`.
 
 ## Inspect
 

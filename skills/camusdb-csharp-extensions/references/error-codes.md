@@ -1,12 +1,17 @@
 # CADB08xx error codes
 
 Read this file when you see a `CADB08xx` code. Base the code's logic on the
-code, not on the message text. Two codes in this range are not extension
+code, not on the message text. Some codes in this range are not extension
 errors. See the `camusdb-troubleshooting` skill for them:
 
 - `CADB0837 StorageCorrupted` is a storage fault.
 - `CADB0847 SnapshotTooOld` means retention removed history that a snapshot
   read needs (HTTP 409). Do not retry the same snapshot.
+- `CADB0849 ReadOnlyTransaction`: a write, `nextval()`, or `setval()` in a
+  read-only transaction. It aborts the transaction. This also applies to the
+  SQL of triggers and procedures.
+- `CADB0850 SnapshotPrecedesBranchFork`: an `AS OF SYSTEM TIME` snapshot is
+  older than the branch's fork. Query the source database.
 
 ## DLL loading and deploy
 
@@ -15,7 +20,7 @@ errors. See the `camusdb-troubleshooting` skill for them:
 | `CADB0800` | `ExtensionPathInvalid` | An extension path is relative, empty, or listed twice. | Use each absolute path once. |
 | `CADB0801` | `ExtensionFileNotFound` | A configured file does not exist. | Copy the DLL to the node. |
 | `CADB0802` | `ExtensionNotAnAssembly` | The file is not a loadable .NET assembly. | Fix the build output. |
-| `CADB0803` | `ExtensionContractMismatch` | Built against a newer contract than the server supports. | Pin `CamusDB.Extensions.Abstractions` to the server's minor version. |
+| `CADB0803` | `ExtensionContractMismatch` | Built against a newer contract than the server supports. The server does not start. | Pin a minor version of `CamusDB.Extensions.Abstractions` that is not newer than the servers, such as `0.17.*`. |
 | `CADB0804` | `ExtensionDuplicateAssembly` | Two files declare the same name and version. | Remove one. |
 | `CADB0805` | `ExtensionDuplicateMember` | A member collides with a built-in, or is defined twice in one extension. | Rename the member. |
 | `CADB0806` | `ExtensionVerificationFailed` | A safe extension uses a disallowed API or assembly. | Remove the API, or review it and use the unsafe list. |
@@ -66,16 +71,23 @@ errors. See the `camusdb-troubleshooting` skill for them:
 | --- | --- | --- | --- | --- |
 | `CADB0838` | `InlineFunctionCompileFailed` | 400 | Compile error, or the compile deadline passed. Gives line and column. | Fix the body. |
 | `CADB0839` | `InlineFunctionRefused` | 400 | The source or the signature is outside the allowed subset. Also trigger SQL text that is not a compile-time constant. Gives the body positions. | Remove the refused construct or type. Bind values with `Sql.Set`. |
-| `CADB0840` | `InlineFunctionBudgetExceeded` | 400 | A call or fire passed a time, allocation, array, or stack budget. | Make the body cheaper, or raise the budget setting. |
+| `CADB0840` | `InlineFunctionBudgetExceeded` | 400 | A call or fire passed a time, allocation, array, or stack budget, or recursed too deep for the stack. The message names the setting. | Make the body cheaper, or raise the budget setting. |
 | `CADB0841` | `InlineFunctionsDisabled` | 400 | The creation flag is off, or the build has no compiler. | Ask the operator to set `inline_functions_enabled` or `inline_triggers_enabled` on every node and restart. |
-| `CADB0842` | `FunctionAlreadyExists` | 409 | The function exists, or its name collides with another function or member. | Use `CREATE OR REPLACE`, or another name. |
+| `CADB0842` | `FunctionAlreadyExists` | 409 | The function exists, or its name is a built-in or a function of an extension that the node loads (installed or not). | Use `CREATE OR REPLACE`, or another name. |
 | `CADB0843` | `FunctionNotFound` | 404 | `DROP`, `ALTER`, or `SHOW CREATE FUNCTION` named a missing inline function. | Check `SHOW FUNCTIONS`. |
 | `CADB0844` | `FunctionHasDependents` | 409 | A view, materialized view, `CHECK`, or inline trigger that calls the function blocks a drop or a signature change. | Drop or rewrite the dependents first, or change only the body. |
-| `CADB0845` | `InlineFunctionUnavailableOnNode` | 503 | This node cannot compile required function or trigger code. Also an inline trigger body that no longer compiles after a column type change. | Upgrade the node, or replace the trigger with a valid body. |
+| `CADB0845` | `InlineFunctionUnavailableOnNode` | 503 | This node cannot compile required function or trigger code. Also an inline trigger body that no longer compiles after a column type change, and a stored body with a custom sort comparison. | Upgrade the node, or replace the body with a valid one. |
 | `CADB0846` | `TriggerOwnerMissing` | 403 | The inline trigger's owner no longer exists. Also nested SQL of a trigger created with authentication off, after authentication is on. | Drop the trigger and create it again under an existing owner with the needed grants. |
+| `CADB0848` | `InlineDefinitionRateExceeded` | 429 | A user who is not a superuser ran more inline `CREATE [OR REPLACE] FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp` statements than `max_inline_definitions_per_user_per_minute` allows. The message says when the next one can run. | Wait, run the script as a superuser, or raise the setting. |
 
 ## Codes outside this range
 
 | Code | Name | Cause | Fix |
 | --- | --- | --- | --- |
 | `CADB0530` | `DependentObjectsExist` | A `DROP COLUMN` or a rename of a column that an inline trigger body names, or that a typed DLL trigger row maps. | Drop or rewrite the trigger first. |
+| `CADB0099` | `InvalidInternalOperation` | Function, trigger, or extension DDL ran on a node that is not the database's schema leader. The message names the leader. | Run the DDL on the leader. |
+| `CADB0400` | `InvalidInput` | A DLL aggregate in `WHERE` or `GROUP BY`; a procedure argument count outside its range; a `NULL` element for a non-nullable array element type. | Fix the call or the signature. |
+| `CADB0407` | `InvalidAstStmt` | Message "Function not found": a call to an extension function before `CREATE EXTENSION` in this database. | Install the extension. |
+| `CADB0517` | `InsufficientPrivilege` | A DLL trigger's SQL runs as the writer, who lacks a grant, such as `INSERT` on an audit table. | Grant the writer the privilege, or use an inline trigger. |
+| `CADB0561` | `TableFunctionRowLimitExceeded` | A table function returned more than `max_table_function_rows` rows in one read. | Narrow the arguments, or change the setting. |
+| `CADB0562` | `StatementTimeout` | A statement ran longer than `statement_timeout_ms`, for example one that calls a function on many rows. | Make the statement cheaper, or raise the setting. Roll back an explicit transaction. |

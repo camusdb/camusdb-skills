@@ -1,8 +1,9 @@
 # Database branches
 
 Source: https://camusdb.github.io/docs/database-branching,
-https://camusdb.github.io/docs/databases, and
-https://camusdb.github.io/docs/time-travel-reads
+https://camusdb.github.io/docs/databases,
+https://camusdb.github.io/docs/time-travel-reads, and
+https://camusdb.github.io/docs/truncate-table
 
 ## What a branch is
 
@@ -27,8 +28,8 @@ Preconditions:
 - The source must have no schema change in flight (`CADB0400`).
 - The source must have no foreign key still being added (refused).
 
-A create on the node that runs a staged change waits for it first. The branch
-then copies the element in `Public`.
+Let every staged schema change on the source, such as an index build, reach
+`Public` before you create a branch.
 
 ## What a branch sees
 
@@ -44,26 +45,55 @@ Schema isolation:
 
 - DDL on the parent is invisible to the branch, and the reverse.
 - `CREATE TABLE`, `ALTER TABLE`, and `CREATE INDEX` act in the branch namespace.
-- `DROP TABLE` and `DROP INDEX` in a branch remove local metadata and overlay
-  data only. They never delete inherited source rows.
+- `DROP TABLE` and `DROP INDEX` in a branch remove the object from the branch
+  schema. The branch's private data is purged in the background. Inherited
+  source rows never change. A table dropped in a branch is not recoverable.
 
 Constraints:
 
 - Uniqueness checks cover the branch plus inherited data. Inserting a key that
-  exists in the snapshot conflicts. Delete the inherited row first.
+  exists in the snapshot fails with `CADB0300`. Delete the inherited row first.
 - `INSERT ... ON CONFLICT` treats an inherited key as a conflict. An update
   writes the branch's own copy. A key the branch deleted does not conflict.
-- Foreign keys are inherited. Checks stay inside the branch.
+- Foreign keys are inherited. Checks read the branch merged with its
+  ancestors as of the fork. A parent row that the source inserts after the
+  fork does not satisfy a check in the branch (`CADB0304`).
 - A branch cannot reference a table in its source database.
 - A transaction runs inside one database. It cannot span a branch and its
   parent.
 
 `TRUNCATE` in a branch gives the branch a new storage id. The branch view
-becomes empty. `RELINK TO` in the branch rebuilds the full merged pre-truncate
-view under a new table name. Reclamation never touches ancestor keys.
+becomes empty. The branch's changes become retired contents, which you can
+recover. `RELINK TO` in the branch rebuilds the full merged pre-truncate view
+under a new table name. Reclamation never touches ancestor keys. A truncate of
+the source after the fork does not change the branch.
 
 A branch inherits a materialized view as published at the fork. It does not
 inherit an in-flight refresh.
+
+## Time travel in a branch
+
+A time-travel read in a branch can use the fork time or a later snapshot. An
+earlier snapshot fails with `CADB0850 SnapshotPrecedesBranchFork`. This also
+applies to the source of `INSERT ... SELECT` and CTAS. To read the earlier
+state, query the source database. The first row of
+`SHOW ANCESTORS FROM <branch>` names it and shows the fork timestamp.
+
+## Privileges in a branch
+
+With authentication on, a new branch starts with no database or table grants,
+because grants are bound to the database id. Global grants (`*.*`) and
+superusers apply as usual. Grant access before a non-superuser runs a
+rehearsal:
+
+```sql
+CREATE DATABASE feature_checkout BRANCH FROM prod;
+GRANT ALL PRIVILEGES ON feature_checkout.* TO dev_user;
+```
+
+The branch copies the source's inline triggers with their owners. A trigger's
+SQL runs with its owner's privileges. Until the owner also has a grant on the
+branch, a write that fires the trigger fails with `CADB0010`.
 
 ## Inspect branches
 
@@ -103,12 +133,15 @@ DROP DATABASE feature_checkout;
 
 - Drop leaves first. A database with live descendants fails with `CADB0508
   DatabaseHasLiveDescendants`.
-- A branch drop is immediate. `RELINK TO` cannot recover it. Confirm with the
+- A branch drop is permanent. `RELINK TO` cannot recover it. Confirm with the
   user before dropping a branch that holds unsaved work.
-- `DROP DATABASE` waits for any staged schema change on the database. It returns
-  only after its purge completes.
-- A transient failure of the descendant scan fails the drop with the retryable
-  `CADB0504`.
+- `DROP DATABASE` waits for any staged schema change on the database. It purges
+  the branch overlay in limited batches and returns only after the purge
+  completes. A larger overlay, including indexes built on inherited rows, takes
+  longer. The purge is not limited by the mutation limit.
+- A temporary failure to read the branch registry is retried three times, then
+  the drop fails with the retryable `CADB0504`. An incomplete purge keeps its
+  recovery markers, and the node continues it at startup.
 - Dropping a branch releases its retention hold on the source.
 - In cluster mode, dropping a parent is fenced against concurrent branch
   creation. If the fence is indeterminate, the drop fails with a retryable
@@ -119,11 +152,13 @@ DROP DATABASE feature_checkout;
 - A live branch keeps the source history at its fork readable, independently
   of the age retention window. Many long-lived branches on a busy source hold
   back storage reclamation.
-- `branch_snapshot_hold_lease_ms` (default `300000`, 5 minutes) sets the hold
-  lease. The background renewer keeps it alive.
-- If a hold is removed from the replicated registry, ancestor reads fail with
-  `CADB0539 BranchSnapshotProtectionLost` (HTTP 410). Recreate the branch from
-  the parent. Do not trust a partial view.
+- `branch_snapshot_hold_lease_ms` (default `300000`, 5 minutes, at least
+  `5000`) sets the hold lease. The background renewer keeps it alive, from any
+  node. A rename of a branch keeps the hold, and a drop releases it.
+- If a hold is removed from the replicated registry, reads and writes that use
+  the branch's ancestry fail with `CADB0539 BranchSnapshotProtectionLost`
+  (HTTP 410). Recreate the branch from the parent. Do not trust a partial
+  view.
 - A deep chain of branches makes reads probe more levels. Keep branches short
   and shallow.
 
@@ -134,6 +169,17 @@ Kahuna metrics to watch:
 | `kahuna.snapshot_floor.live_holds` | Live snapshot holds. Steady growth means branches are not dropped. |
 | `kahuna.snapshot_floor.effective_floor_ms` | How far back the oldest hold pins history. |
 | `kahuna.snapshot_floor.missing_protected_version_total` | Must stay `0`. |
+
+## Error codes
+
+| Code | Name | Cause |
+| --- | --- | --- |
+| `CADB0010` | `DatabaseDoesntExist` | Source missing or dropped during the create. With authentication, no grant on the branch for the caller or a fired trigger's owner. |
+| `CADB0012` | `DatabaseAlreadyExists` | Branch name taken, without `IF NOT EXISTS`. |
+| `CADB0400` | `InvalidInput` | Schema change in progress on the source, snapshot hold not taken, or another precondition. |
+| `CADB0508` | `DatabaseHasLiveDescendants` | `DROP DATABASE` of a database with a live branch. |
+| `CADB0539` | `BranchSnapshotProtectionLost` | The branch's snapshot hold was removed. Recreate the branch. HTTP 410. |
+| `CADB0850` | `SnapshotPrecedesBranchFork` | A time-travel snapshot before the fork. Query the source database. |
 
 ## Limits
 

@@ -1,6 +1,6 @@
 ---
 name: camusdb-query-performance
-description: Diagnoses and fixes slow CamusDB SQL queries. Covers SHOW STATEMENT STATS, SHOW SLOW QUERIES, SHOW QUERIES, SHOW INDEX USAGE, EXPLAIN and EXPLAIN (ANALYZE) plans (table-scan, index-range-scan, index-only=true, gin-scan, topk, top_k, window, lock_rows, hash-join, merge-join, index-nested-loop-join, computed_once, recursive-union, estimate_trace, gather), SHOW STATISTICS FOR, ANALYZE TABLE and automatic analyze, CREATE INDEX with INCLUDE, DROP INDEX, @{FORCE_INDEX=...}, {cache=...} result-cache hints and EVICT CACHE, AS OF SYSTEM TIME reads, correlated subqueries and semi-joins, WITH and WITH RECURSIVE CTEs (MATERIALIZED), LATERAL joins, spill to disk, buffered result limits, distributed queries, SHOW RANGES, key-range sharding and SQL routing advice. Use when a CamusDB query is slow, a plan looks wrong, estimates differ from actual rows, a query does a full scan or spills, an index looks unused, or errors CADB0549, CADB0536, CADB0507, CADB0556 or CADB0560 appear.
+description: Diagnoses and fixes slow CamusDB SQL queries. Covers SHOW STATEMENT STATS, SHOW SLOW QUERIES, SHOW QUERIES, SHOW INDEX USAGE, EXPLAIN and EXPLAIN (ANALYZE) plans (table-scan, index-range-scan, index-only=true, gin-scan, topk, top_k, hash-join, merge-join, index-nested-loop-join, computed_once, actual_time_ms, estimate_trace, gather), SHOW STATISTICS FOR, ANALYZE TABLE, CREATE INDEX with INCLUDE or expressions, DROP INDEX, @{FORCE_INDEX=...}, {cache=...} result-cache hints and EVICT CACHE, AS OF SYSTEM TIME reads, correlated subqueries, WITH and WITH RECURSIVE CTEs, LATERAL joins, spill to disk, statement_timeout_ms and statement limits, distributed queries, SHOW RANGES, key-range sharding and SQL routing advice. Use when a CamusDB query is slow, a plan looks wrong, estimates differ from actual rows, a query does a full scan or spills, an index looks unused, or errors CADB0549, CADB0536, CADB0507, CADB0556, CADB0560, CADB0561, CADB0562 or CADB0564 appear.
 ---
 
 # CamusDB query performance
@@ -45,20 +45,23 @@ never sees that statement.
 
 - Statement statistics are off by default. Run
   `SET CLUSTER SETTING statement_stats_enabled = true`. The next statement counts.
-- The totals are cumulative. Read twice and subtract to measure a window.
-- `sample_sql` is the first text seen, not the slowest.
+- The totals are cumulative: read twice and subtract. `sample_sql` is the first
+  text seen, not the slowest.
 - A moving `statement_stats.dropped` counter in `SHOW ENGINE STATS` means the table
   is full. Raise `statement_stats_max_shapes` (needs a restart).
-- The slow query log is off by default. Enable it in `config.yml` with
-  `slow_query_log_enabled: true` and `slow_query_log_threshold_ms: 1000`, or run
-  `SET CLUSTER SETTING slow_query_log_enabled = true`.
+- The slow query log is off by default. Run
+  `SET CLUSTER SETTING slow_query_log_enabled = true` (threshold
+  `slow_query_log_threshold_ms`, default 1000). In a row, read `full_scan`,
+  `spilled`, `rows_read` and `rows_returned`.
 - `SHOW STATEMENT STATS` and `SHOW SLOW QUERIES` need a superuser when
   authentication is on. Both are node-local and in memory only.
-- In a slow-log row, read `full_scan`, `spilled`, `rows_read` and `rows_returned`.
 - `SHOW CLUSTER QUERIES` lists every node. Past
   `cluster_activity_max_concurrent_fan_outs` it fails with `CADB0558`. Retry it.
 - Stop a runaway read with `CANCEL QUERY '<query_id>'`. Only reads are
-  cancellable. CamusDB has no statement timeout.
+  cancellable. `KILL TRANSACTION '<transaction_id>'` rolls back an open
+  transaction from `SHOW TRANSACTIONS`, such as an idle one that holds locks.
+- `statement_timeout_ms` is off by default. When set, a longer statement fails
+  with `CADB0562`.
 
 ### 2. Read the plan
 
@@ -68,9 +71,8 @@ EXPLAIN SELECT id, total FROM orders WHERE customer_id = 42 ORDER BY total DESC 
 
 Plain `EXPLAIN` builds the plan and does not run the query. Two exceptions read
 storage: an uncorrelated subquery runs once during planning, and the join planner
-can read a small filtered dimension table (see
-[references/planner-rules.md](references/planner-rules.md)). Rows come parent
-first; read from the bottom row upward. Read
+can read a small filtered dimension table. Rows come parent first; read from
+the bottom row upward. `depth` gives each row's level (`0` is the root). Read
 [references/explain-nodes.md](references/explain-nodes.md) for every node
 name, detail field and informational row.
 
@@ -79,8 +81,8 @@ Answer these questions:
 - Is the leaf `table-scan`, `index-lookup`, `index-range-scan`,
   `index-in-list` or `gin-scan`?
 - Is there a `filter` above the scan? Those predicates are not index bounds.
-- Is there a `sort`? Then no index supplies the order.
-- Is there a `topk` instead? Then a `LIMIT` bounds the sort.
+- Is there a `sort`? Then no index supplies the order. A `topk` is a sort that a
+  `LIMIT` bounds.
 - Does the `aggregate` show `top_k=[...]`? Then a grouped top k keeps fewer groups.
 - Does the scan show `index-only=true`? Then the index covers the query.
 - Which join algorithm runs, and which side is `build=`?
@@ -92,14 +94,13 @@ EXPLAIN (ANALYZE) SELECT id, total FROM orders WHERE customer_id = 42 LIMIT 10;
 ```
 
 `EXPLAIN (ANALYZE)` executes the full query and drains it. Extra columns:
-`actual_rows`, `rows_read`, `actual_time_ms` (root row only), `kv_lookups`,
-`kv_scan_entries`, `estimate_trace`.
+`actual_rows`, `rows_read`, `actual_time_ms`, `kv_lookups`, `kv_scan_entries`,
+`estimate_trace`. Each operator has its own `actual_time_ms`. It includes the
+time of its inputs, so subtract the child's time to find the slow step.
 
-**Warning: `EXPLAIN (ANALYZE)` of `SELECT ... FOR UPDATE` takes real row locks.**
-The rows stay locked until the transaction ends, and `NOWAIT` can fail it with
-`CADB0555`. Roll back after you measure. Plain `EXPLAIN` of the same statement
-takes no lock and shows a `lock_rows` row. Under `ANALYZE` that row adds
-`locked=`, `skipped-held=` and `recheck-dropped=`.
+**Warning: `EXPLAIN (ANALYZE)` of `SELECT ... FOR UPDATE` takes real row locks**
+until the transaction ends, and `NOWAIT` can fail it with `CADB0555`. Roll back
+after you measure. Plain `EXPLAIN` of it takes no lock.
 
 | Signal | Meaning |
 | --- | --- |
@@ -109,7 +110,7 @@ takes no lock and shows a `lock_rows` row. Under `ANALYZE` that row adds
 | High `kv_scan_entries` on `table-scan` | Full scan. Look for a usable index. |
 | `ran=nested-loop-rescan` on a join | Right side reread for each left row. Index the right join key. |
 | `ran=grace-hash` on a join | Hash join spilled to disk. |
-| `ran=nested-loop-fallback` on a join | Hash build exceeded its limit with spill off. |
+| `ran=nested-loop-fallback` on a join | Spill is off and the hash build passed `hash_join_max_build_rows` or `hash_join_max_build_bytes`. |
 
 ### 4. Check statistics
 
@@ -151,6 +152,16 @@ CREATE INDEX orders_customer_idx ON orders (customer_id) INCLUDE (status, total)
 SELECT customer_id, status, total FROM orders WHERE customer_id = 42;
 ```
 
+**Index a computed value.** Write the same expression in the query and the index:
+
+```sql
+CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)));
+SELECT id FROM users WHERE lower(email) = 'alice@example.com';
+```
+
+The scan detail shows `expressions=[...]`. Expression keys have no statistics.
+Joins and streaming `GROUP BY` or `DISTINCT` do not use them.
+
 **Match the sort direction.** CamusDB scans an index forward only.
 `ORDER BY created_at DESC` needs an index declared `created_at DESC`.
 
@@ -164,9 +175,8 @@ SHOW INDEX USAGE FROM orders;
 DROP INDEX orders_legacy_ref_idx ON orders;
 ```
 
-- Drop only when `reads` and `constraint_reads` are 0 and `writes` is not 0.
-- Compare the window with `tracked_since`. Zero reads over one hour proves nothing.
-- Check every node. The counts are per node and reset on restart.
+- Drop only when `reads` and `constraint_reads` are 0 and `writes` is not 0, over
+  a long `tracked_since` window, on every node. Counts reset on restart.
 - Do not drop a unique index or a primary key because `reads` is 0. It enforces
   a constraint.
 - `SHOW INDEX USAGE` needs a superuser. Plain `EXPLAIN` adds no count.
@@ -175,11 +185,9 @@ DROP INDEX orders_legacy_ref_idx ON orders;
 semi-joins and anti-joins by indexing the inner column. Index the correlated
 columns of an `EXISTS`. Use qualified names in joins.
 
-- An uncorrelated subquery runs once and folds to its value, at any depth.
-- A correlated subquery runs per outer row. A simple one-table `EXISTS` seeks an
-  index on its correlated columns. Other bodies use the full query pipeline. A
-  bounded per-statement cache can reuse some results for repeated outer values.
-  See [references/planner-rules.md](references/planner-rules.md#subqueries).
+- An uncorrelated subquery runs once. A correlated one runs per outer row; a
+  simple one-table `EXISTS` seeks an index on its correlated columns. See
+  [references/planner-rules.md](references/planner-rules.md#subqueries).
 - A column in an `IN` list, such as `IN (preferred_status, 'pending')`, makes
   the list per row. It is not an index seek.
 - A CTE read twice or more is computed once, in full, even under a reader's
@@ -204,8 +212,10 @@ SELECT player_id, score FROM leaderboard AS OF SYSTEM TIME '-10s'
 ORDER BY score DESC LIMIT 100;
 ```
 
-A timestamp older than the retained history fails with `CADB0847 SnapshotTooOld`.
-A retry at the same timestamp fails again. Pick a newer timestamp.
+Put the clause once, on the outer query. In a subquery or a CTE body it fails
+with `CADB0409`. A timestamp older than the retained history fails with
+`CADB0847 SnapshotTooOld`. A retry at the same timestamp fails again. Pick a
+newer timestamp.
 
 **Index a JSONB filter.** Use a GIN index for `@>`, `?`, `?|`, `?&` and
 `->> 'k' = text`. Other forms and joins do not use it:
@@ -221,8 +231,8 @@ SELECT id, name FROM robots@{FORCE_INDEX=robots_year_idx} WHERE year >= 1980;
 ```
 
 When the predicate can bound the named index, that bounded scan is the plan, even
-when it is slower. When it cannot, the automatic choice runs. A name that is not a
-readable index of the table is an error. Read
+when it is slower. When it cannot, the automatic choice runs. A name that is not an
+index of the table fails with `CADB0405`. Read
 [references/planner-rules.md](references/planner-rules.md) to predict the choice.
 
 ### 6. Confirm
@@ -234,13 +244,11 @@ counters drop. Repeat with production-like data and statistics.
 ## Key rules
 
 - **Unique equality is a point lookup.** `index-lookup` on `~pk` or a `UNIQUE`
-  index reads one row.
-- **Non-unique equality is a range scan.** It shows `index-range-scan`.
+  index reads one row. A non-unique equality is an `index-range-scan`.
 - **Any index column type can serve an equality.** A value with no successor
   still seeks the index. The cost model can still pick a full scan.
 - **Pattern predicates never drive an index.** `LIKE`, `ILIKE`, `~`, `~*`,
-  `!~`, `!~*` are residual filters. `LIKE` and `ILIKE` are still priced from the
-  histogram.
+  `!~`, `!~*` are residual filters. The histogram still prices `LIKE`, `ILIKE`.
 - **A predicate on an `INCLUDE` column is a filter**, not an index bound.
 - **Keep an indexed column outside the calculation.**
   `created_at > now() - INTERVAL '7 days'` can use an index range.
@@ -255,68 +263,57 @@ counters drop. Repeat with production-like data and statistics.
   small.
 - **The plan cache is off by default** (`plan_cache_enabled: false`). When on,
   it reuses decisions across literal values. A fresh `ANALYZE` makes the next
-  lookup on that node plan again.
+  lookup on that node plan again. `EXPLAIN` never reads the plan cache.
 
-## Spill to disk
+## Spill and statement limits
 
-Sorts, hash joins, `GROUP BY`, hash `DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT`,
-window functions, derived tables, computed-once CTE rows, recursive work tables and
-DML match sets can spill. `UNION ALL` never does. Spill is off by default
-(`spill_enabled: false`). The per-operator thresholds are
-`spill_threshold_rows: 500000` and `spill_threshold_bytes: 268435456`. A spilled
-query trades memory for disk I/O. An index that supplies the order removes the sort.
-A spilled `GROUP BY ... ORDER BY COUNT(...) DESC LIMIT n` with `top_k` in the plan
-can skip spill partitions that cannot beat the n-th count. It still scans the input.
+Spill to disk is on by default (`spill_enabled: true`). It is off in the
+browser playground. One operator spills past `spill_threshold_rows` (500,000) or
+`spill_threshold_bytes` (256 MiB). A spill trades memory for disk I/O. An index
+that supplies the order removes the sort. With spill off, a hash build past
+`hash_join_max_build_rows` or `hash_join_max_build_bytes` runs as a nested loop.
+Read [references/spill-and-limits.md](references/spill-and-limits.md) for what
+spills, each setting and what each limit counts.
 
-| Error | Meaning | Action |
+| Error | Cause | Action |
 | --- | --- | --- |
-| `CADB0549` SpillLimitExceeded | Node exceeded `spill_max_total_bytes` (8 GiB default) | Add `LIMIT`, an index for the order, or a filter |
-| `CADB0536` InsufficientDiskSpace | Spill would cross `min_free_disk_bytes` | Free disk space |
-| `CADB0507` SpillStorageUnavailable | Spill file could not be created | Fix `data_dir` permissions or space |
-
-## Result and statement limits
-
-| Error | Limit | Action |
-| --- | --- | --- |
-| `CADB0556` ResultSetTooLarge | `max_buffered_result_rows` (1,000,000) or `max_buffered_result_bytes` (256 MiB) on one buffered response | Use a streaming transport, or page with `LIMIT` and `OFFSET` |
-| `CADB0557` StatementTooLarge | `max_statement_bytes` (8 MiB) of inline SQL text | Bind the values as parameters |
-| `CADB0558` ConcurrencyLimitExceeded | `max_open_explicit_transactions` (10,000) or the cluster fan-out cap | Retry after a back-off |
-| `CADB0560` RecursiveQueryLimitExceeded | `max_recursive_cte_iterations` (10,000 steps) or `max_recursive_cte_rows` (10,000,000) | Add a stopping predicate, then adjust the limit |
-| `CADB0413` StatementTooDeeplyNested | 1,000 nesting levels, or 250,000 parse nodes copied by one `WITH` | Reduce nesting or CTE reuse |
-
-- `CADB0556` applies to `/execute-sql-query` and `/query`. It rolls back the
-  statement's transaction, including a write with `RETURNING`.
-- Streaming transports are not capped: `/execute-sql-query-stream` and the gRPC
-  query stream.
-- All except the `CADB0413` limits are runtime settings. `0` disables a limit.
+| `CADB0549` SpillLimitExceeded | Spill files passed `spill_max_total_bytes` (8 GiB) on the node | Add `LIMIT`, an index for the order, or a filter |
+| `CADB0536` InsufficientDiskSpace | A spill write would pass `min_free_disk_bytes` | Free disk space |
+| `CADB0507` SpillStorageUnavailable | A spill file could not be created | Fix `data_dir` permissions or space |
+| `CADB0556` ResultSetTooLarge | A buffered response passed 1,000,000 rows or 256 MiB | Stream the read, or page with `LIMIT` and `OFFSET` |
+| `CADB0557` StatementTooLarge | Inline SQL text passed 8 MiB | Bind the values as parameters |
+| `CADB0558` ConcurrencyLimitExceeded | Explicit transactions or cluster fan-outs at their cap | Retry after a back-off |
+| `CADB0560` RecursiveQueryLimitExceeded | A recursive CTE passed 10,000 steps or 10,000,000 rows | Add a stopping predicate |
+| `CADB0561` TableFunctionRowLimitExceeded | One read of a function in `FROM` passed 5,000,000 rows | Narrow its arguments |
+| `CADB0562` StatementTimeout | The statement ran past `statement_timeout_ms` | Fix the plan. In a transaction, roll back first |
+| `CADB0563` ViewComplexityLimitExceeded | A view expansion passed the view limit named in the message | Flatten the view chain |
+| `CADB0564` TooManyTablesInStatement | More relations than `max_tables_per_statement` (64) | Split the statement |
+| `CADB0413` StatementTooDeeplyNested | 1,000 nesting levels, or 250,000 parse nodes copied by `WITH` | Reduce nesting or CTE reuse |
 
 ## Clusters
 
 Distributed execution is off by default. It needs `key_range_sharding: true`
 and `distributed_query_execution: true`. Only full scans of primary rows split
-into fragments. Read
-[references/distributed-execution.md](references/distributed-execution.md) for
-`gather`, `gather-span`, broadcast joins, `SHOW RANGES`, parallel scans and
-routing advice.
+into fragments. Read [references/distributed-execution.md](references/distributed-execution.md)
+for `gather`, broadcast joins, `SHOW RANGES`, parallel scans and routing advice.
 
 ## Common mistakes
 
-- Writing `EXPLAIN ANALYZE SELECT ...` as in PostgreSQL. CamusDB needs the
-  parentheses: `EXPLAIN (ANALYZE) SELECT ...`.
-- Adding `VERBOSE`, `BUFFERS` or `FORMAT JSON`. CamusDB rejects unknown
-  options. Valid options are `LOGICAL`, `PHYSICAL`, `ANALYZE`.
+- Writing `EXPLAIN ANALYZE SELECT ...`, or adding `VERBOSE`, `BUFFERS` or
+  `FORMAT JSON`. Write `EXPLAIN (ANALYZE) SELECT ...`. Unknown options fail with
+  `CADB0400`. Valid options are `LOGICAL`, `PHYSICAL`, `ANALYZE`.
 - Running `EXPLAIN` on `UPDATE` or `DELETE`. `EXPLAIN` accepts a `SELECT` only,
   including a set operation and `FOR UPDATE`. Explain the equivalent
   `SELECT ... WHERE`.
-- Using CockroachDB `STORING (...)`. CamusDB uses `INCLUDE (...)`.
-- Using CockroachDB `table@index` or MySQL `USE INDEX`. Write
-  `table@{FORCE_INDEX=index}`.
+- Using CockroachDB `STORING (...)` or `table@index`, or MySQL `USE INDEX`.
+  Write `INCLUDE (...)` and `table@{FORCE_INDEX=index}`.
 - Declaring a `DESC` key on a `STRING` or `BYTES` column. CamusDB rejects it with
-  `InvalidInput`.
+  `CADB0400`.
 - Trusting `estimated_cost` as milliseconds. It is unitless model work.
 - Treating a missing `ON` condition in `EXPLAIN` as skipped. Hash and merge joins
   show only key pairs. A final post-join filter has no row.
-- Adding a cache hint to a join or inside `BEGIN ... COMMIT`. It has no effect.
+- Adding a cache hint to a join, a view read or inside `BEGIN ... COMMIT`. It has
+  no effect.
 - Expecting `pg_stat_statements` or `pg_stat_user_indexes`. Use
   `SHOW STATEMENT STATS` and `SHOW INDEX USAGE`.
 - Putting a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`
@@ -339,10 +336,15 @@ routing advice.
   `{cache=...}` or using `EVICT CACHE`.
 - [references/distributed-execution.md](references/distributed-execution.md):
   read for clusters, key-range sharding, `SHOW RANGES` and routing advice.
+- [references/spill-and-limits.md](references/spill-and-limits.md): read when a
+  query spills, a hash join falls back to a nested loop, or a limit error or
+  `CADB0562` appears.
 - Public docs, under `https://camusdb.github.io/docs/`: `explain`,
   `query-planning`, `query-planner-internals`, `show-statistics`,
   `automatic-analyze`, `sql-indexes`, `query-result-cache`, `spill-to-disk`,
-  `query-activity`, `slow-query-log`, `statement-stats`, `index-usage`, `json`,
-  `best-practices`, `time-travel-reads`, `joins-and-subqueries`, `sql-queries`,
-  `sql-expression-syntax`, `sql-fromless-select`, `distributed-queries`,
-  `data-types`, `functions-datetime`, `statement-nesting-limit`.
+  `query-activity`, `slow-query-log`, `statement-stats`, `index-usage`,
+  `engine-stats`, `json`, `best-practices`, `time-travel-reads`,
+  `joins-and-subqueries`, `sql-queries`, `sql-expression-syntax`,
+  `sql-fromless-select`, `distributed-queries`, `data-types`,
+  `functions-datetime`, `functions-set-returning`, `views`,
+  `statement-nesting-limit`, `settings-reference`.

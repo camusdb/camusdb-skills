@@ -3,6 +3,7 @@
 Read this file before you build, deploy, install, or upgrade a C# extension DLL.
 DLL extensions are the only way to add table functions, aggregates, and
 procedures, or code outside the inline allowlist.
+Source docs: https://camusdb.github.io/docs/csharp-extensions, https://camusdb.github.io/docs/functions-set-returning#row-limit, and https://camusdb.github.io/docs/logical-dump-and-reimport#extensions-and-inline-code
 
 ## Project
 
@@ -20,10 +21,11 @@ procedures, or code outside the inline allowlist.
 ```
 
 - Target `netstandard2.0` or `net10.0`.
-- Pin the minor version of the servers, such as `0.17.*`. In `0.x`, a minor
-  release can change the contract.
+- Pin a minor version that is not newer than your servers. In `0.x`, a newer
+  minor version counts as a newer contract. `0.17.*` works with 0.17, 0.18, and
+  0.19 servers. The docs name 0.17.2 as the newest package on NuGet.
 - A server loads an extension built against the same or an older contract. A
-  newer contract fails with `CADB0803`.
+  DLL built against a newer contract fails with `CADB0803`, and the server does not start.
 - Do not deploy the contract DLL. The server uses its own copy and ignores a
   bundled one.
 
@@ -35,8 +37,7 @@ using CamusDB.Extensions;
 [assembly: CamusExtension("text_utils", "1.0.0")]
 ```
 
-- The name is not case-sensitive. It starts with a letter or underscore, then
-  letters, digits, or underscores.
+- The name is not case-sensitive. It must match `[A-Za-z_][A-Za-z0-9_]*`.
 - The version is SemVer `major.minor.patch`, with an optional `-prerelease`.
   No `+build` metadata.
 - A missing or bad manifest stops startup with `CADB0827`.
@@ -68,6 +69,7 @@ SELECT text_utils.greet('ann');   -- qualified with the extension name
 ```
 
 - Mark a public static method with `[CamusFunction]`.
+- Before `CREATE EXTENSION` in the database, a call returns `CADB0407 Function not found`.
 - Names and aliases are not case-sensitive. A collision with a built-in, or a
   duplicate inside one extension, stops startup (`CADB0805`).
 - Two extensions with the same member name cannot both be installed in one
@@ -119,12 +121,16 @@ SELECT p.id, w.word FROM posts AS p, split_words(p.title) AS w;  -- implicit LAT
   null element gives a NULL row.
 - The server reads the sequence lazily and disposes the enumerator on `LIMIT`,
   cancel, or error. It checks cancellation between yielded values only.
-- There is no output row cap.
+- One read returns at most `max_table_function_rows` rows (default 5,000,000,
+  runtime cluster setting). The next row returns `CADB0561`. The count includes rows
+  that `WHERE` removes later. A join that reads the function again starts a new count.
+  A `LIMIT` that stops the read early prevents the error; a `LIMIT` after a sort
+  or an aggregate does not. `0` or less turns the limit off.
 - A join can read the function again. A non-volatile function must give the
   same rows again. A volatile function's rows are kept for the statement.
 - `CountRowsMethod` names a cheap public static method with the same parameters
   that returns `long?`. The planner calls it for constant arguments. `EXPLAIN`
-  shows the estimate on `function-scan`.
+  shows the estimate on `function-scan`. Without it, the estimate is 10,000 rows.
 - Table functions run on the coordinator. Failures give `CADB0809`.
 
 ## Aggregates
@@ -155,12 +161,13 @@ FROM items GROUP BY category HAVING geomean(price) > 10;
 - `Create` makes one state per group. `Accumulate` returns `void` and takes
   the state, then the SQL arguments. Write exactly one public `Accumulate`.
 - `Finish` returns a supported type, arrays included.
-- A global aggregate over zero rows still calls `Create` and `Finish`.
+- A global aggregate over zero rows still calls `Create` and `Finish`. A
+  `GROUP BY` over zero rows has no groups.
 - Non-nullable arguments skip NULL rows.
 - One instance serves concurrent statements. Keep group data in the state.
 - Set `StateSizeHint` when a state needs more than the 64-byte default.
-- Use aggregates in the select list and `HAVING`. They are refused in `WHERE`,
-  `JOIN ON`, `GROUP BY`, defaults, and checks.
+- Use aggregates in the select list and `HAVING`, also in expressions. In other
+  places, such as `WHERE` and `GROUP BY`, they return `CADB0400`.
 - No window use, no `DISTINCT` arguments, no distributed partial aggregation.
   `Merge` is not called in this version.
 
@@ -233,6 +240,8 @@ public sealed class TrimCustomerName : ICamusTrigger<OrderRow>
   `AFTER` objects are ignored. Cast to `ITriggerContext` for untyped rows.
 - A mapped column cannot be dropped or renamed while the trigger exists
   (`CADB0530`). Drop the trigger first.
+- If an extension update changes the row class so that it no longer fits the
+  table, the first write that fires the trigger returns `CADB0836`.
 - Typed rows allocate an object per row image. Use untyped triggers when that
   cost matters.
 
@@ -264,11 +273,11 @@ CALL transfer(@from, @to, 10 * 3);
 ```
 
 - Arguments are evaluated first. A count outside `MinArguments` to
-  `MaxArguments` is refused.
+  `MaxArguments` returns `CADB0400`.
 - The procedure runs in the `CALL` transaction. A throw rolls back all of it
   with `CADB0822`.
-- `CALL` returns the total changed rows and no result set. Send it with an
-  execute or non-query API. It cannot be prepared.
+- `CALL` returns the total changed rows and no result set. Send it with the
+  non-query API of your client, such as `/execute-sql-non-query`. It cannot be prepared.
 - `CALL` needs a superuser.
 
 ## SQL from a DLL trigger or procedure
@@ -276,7 +285,7 @@ CALL transfer(@from, @to, 10 * 3);
 - `context.Sql` runs in the same transaction, with the invoking user's
   privileges.
 - So if a DLL trigger inserts audit rows, writers need `INSERT` on the audit
-  table. Do not grant them `UPDATE` or `DELETE` there when the audit history
+  table, or the write returns `CADB0517`. Do not grant them `UPDATE` or `DELETE` there when the audit history
   must stay protected. An inline trigger can hold that `INSERT` through its
   owner instead.
 - `ExecuteAsync` runs `INSERT`, `UPDATE`, or `DELETE` and returns the changed
@@ -307,9 +316,14 @@ CALL transfer(@from, @to, 10 * 3);
 - Use `IReadOnlyList<T>` in signatures. `long[]` is refused. A method that
   returns `IReadOnlyList<long>` can return an array.
 - NULL elements need nullable value elements, such as `IReadOnlyList<long?>`.
+  With `IReadOnlyList<long>`, `sum_list(ARRAY[1, NULL, 3])` returns `CADB0400`.
   Nested arrays and arrays of `byte[]` are not supported.
-- A `NUMERIC` that does not fit `decimal` fails with `CADB0810`. Returned
-  decimals with more than nine fractional digits round half away from zero.
+- A `NULL` array follows the nullability of the parameter.
+- In procedure arguments and `IRow.GetValue`, an array is a list with nullable elements.
+- A `NUMERIC` that does not fit `decimal` fails with `CADB0810`; it is not truncated.
+  For example, `99999999999999999999999999999` (29 digits) does not fit.
+- Returned decimals with more than nine fractional digits round half away from
+  zero. A function that returns `2m / 3m` gives `0.666666667`.
 - Byte arrays are copies. Changing one does not change stored data.
 - Typed row access: `IRow.GetArray<T>` and `IWritableRow.SetArray<T>`.
 
@@ -331,6 +345,8 @@ unsafe_extension_assemblies:
   every node.
 - A bad path, a missing file, a missing manifest, or a duplicate name and
   version stops startup.
+- At startup, the server logs each extension it loads, with its trust level,
+  SHA-256, and members. It logs a warning for each unsafe extension.
 - Only the operator account should be able to write to extension folders.
 
 ### Dependency hash
@@ -353,7 +369,13 @@ unsafe_extension_assemblies:
 
 - `extension_assemblies` (safe): CamusDB inspects the metadata. It refuses
   file, process, network, native, and dynamic-load APIs (`CADB0806`,
-  `CADB0807`).
+  `CADB0807`). A finding stops startup, and the error names it:
+
+```text
+Extension '/opt/camusdb/extensions/Bad.Ext.dll' failed the SAFE check (1 finding(s)): type System.IO.File. Review the code, then list it under unsafe_extension_assemblies if it must load.
+```
+
+- Dependencies that a safe extension loads at runtime must also be on the allowlist.
 - `unsafe_extension_assemblies`: no checks. The code can load private
   dependencies from its own folder.
 - Safe mode is not a sandbox. The code can use unbounded CPU or memory. A stack
@@ -400,6 +422,9 @@ DROP EXTENSION text_utils;
   tables with its triggers.
 - `SHOW EXTENSIONS` shows the build as `missing`. Deploy the exact build and
   restart.
+- The node logs the problem when it opens the database, for example: `Database shop has
+  extension text_utils installed, but this node loads extension 'text_utils' versions 1.0.0,
+  not the installed version 2.0.0; ...`
 
 ## SHOW EXTENSIONS
 
@@ -418,9 +443,18 @@ reports `dependencies_sha256`.
 
 ## Dumps and the playground
 
-- A logical dump includes `CREATE EXTENSION name VERSION 'version'`, but no DLLs
-  and no trigger definitions. Deploy the files before the reimport. Create the
-  triggers again after you load the rows.
+- `camus-dump` 0.16.0 and later includes the extension installs. Version 0.18.0
+  and later also includes inline functions and the triggers. With an older
+  version, recreate them from your own scripts.
+- Load order: extensions, inline functions, sequences, tables with their rows,
+  then triggers. The load does not fire the triggers.
+- The DLLs are not in the dump. Deploy the same builds and their dependencies on
+  each target node, and restart, before the load. A missing version makes
+  `CREATE EXTENSION` fail.
+- Only a superuser can read the installed extensions. A dump by another user
+  leaves them out, with a warning.
+- Inline code needs `inline_functions_enabled` and `inline_triggers_enabled` on
+  the target. A trigger with no owner on the source is owned by the user who loads the dump.
 - The browser playground cannot load extensions.
 
 ## Limits

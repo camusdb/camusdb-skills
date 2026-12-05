@@ -63,7 +63,9 @@ a UNION b EXCEPT c         -- (a UNION b) EXCEPT c
 
 Each value converts to the output type before rows compare.
 `SELECT 1 UNION SELECT 1.0` returns one row, `1.0`. A `string` column with a `date`
-column fails. Only a literal in the operand's own select list converts.
+column fails. Only a literal in the operand's own select list converts. A column of
+only untyped `NULL` values is `STRING`, but it takes the other operand's type in an
+enclosing set operation.
 
 ### ORDER BY, LIMIT, and OFFSET
 
@@ -90,7 +92,8 @@ Rules:
 
 - A set operation inside a derived table or subquery of a view body cannot use `*`.
 - All operands read one snapshot. An operand with its own `AS OF SYSTEM TIME` fails
-  with `InvalidAsOfSystemTime`.
+  with `CADB0409`. Wrap the set operation in a derived table and put the clause on
+  the outer query.
 - Each operand needs `SELECT` on the tables it reads.
 - `FOR UPDATE` over a set operation fails with `CADB0400`.
 - A `WITH` query can name a set-operation result, and an operand can hold a `WITH`.
@@ -293,14 +296,29 @@ join, order needs an `ORDER BY`.
 A buffered endpoint caps a large result with `CADB0556`. Use the streaming endpoint,
 or page the result.
 
+### Row limit
+
+One read of a function in `FROM` makes at most `max_table_function_rows` rows
+(default 5,000,000). The next row fails with `CADB0561`
+`TableFunctionRowLimitExceeded`, and a retry fails again. The limit covers
+`generate_series`, the `jsonb_*` table functions, and extension table functions.
+
+- The count includes rows that `WHERE` drops later.
+- A `LIMIT` that stops the stream early avoids the error:
+  `SELECT n FROM generate_series(1, 1000000000) AS n LIMIT 10` returns ten rows.
+  A sort or an aggregate reads every row, so `COUNT(*)` over that series fails.
+- A join that reads the function again for each left row starts a new count.
+- Narrow the range, or ask an operator to change the runtime cluster setting.
+  `0` or less turns it off.
+
 ### Not supported
 
 | Form | Result |
 | --- | --- |
 | `SELECT generate_series(1, 3)` | `CADB0533`: only in `FROM`. |
-| A timestamp, date, or `numeric` series | Error: arguments must be integers. |
+| A timestamp, date, or `numeric` series | Error: arguments must be integers. A date gives `CADB0400`. |
 | `WITH ORDINALITY` | Parse error. |
 | `unnest`, `generate_subscripts`, `regexp_matches`, `regexp_split_to_table` in `FROM` | `CADB0533`. |
 | A scalar function in `FROM`, such as `FROM upper('a')` | `CADB0400`. |
 | An unknown name, such as `FROM no_such_function(1)` | `CADB0400`. |
-| An outer name of a correlated `EXISTS` body inside a table-function argument | Not supported. |
+| An outer name of a subquery inside a table-function argument | The docs disagree. Test it first. See [ctes-and-lateral.md](ctes-and-lateral.md). |

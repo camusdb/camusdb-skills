@@ -14,7 +14,7 @@ EXPLAIN SELECT ... UNION SELECT ...          -- a set operation
 EXPLAIN SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]   -- a locking read, in every form
 ```
 
-- Only these three option words exist. Any other word is an error.
+- Only these three option words exist. Any other word fails with `CADB0400`.
 - `EXPLAIN` accepts a `SELECT` statement only. A set operation and `FOR UPDATE`
   count as a `SELECT`. `UPDATE`, `DELETE` and `INSERT` do not.
 - An uncorrelated subquery executes once during planning, even for plain
@@ -30,10 +30,12 @@ EXPLAIN SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]   -- a locking read, in eve
   transaction.
 - `EXPLAIN` without `ANALYZE` adds no count to `SHOW INDEX USAGE`.
   `EXPLAIN (ANALYZE)` adds counts.
-- A `SELECT` without `FROM` and without `WHERE` renders `constant-source`,
-  `project`, and `limit` when present. It has no costed plan, and
-  `EXPLAIN (ANALYZE)` rejects it. Plain `EXPLAIN` of this form does not run the
-  projection subqueries.
+- Every form plans the query again. It does not read the plan cache, also with
+  `plan_cache_enabled` on. It shows the order that a new search picks.
+- A `SELECT` without `FROM` and without `WHERE` renders a `project` over a
+  `constant-source`, with a `limit` when present. It has no costed plan, and
+  `EXPLAIN (ANALYZE)` rejects it with `CADB0400`. Plain `EXPLAIN` of this form
+  does not run the projection subqueries.
 - A `SELECT` without `FROM` but with `WHERE` plans a `function-scan` of
   `*single_row*`. `EXPLAIN (ANALYZE)` works on it and runs the filter and the
   projection.
@@ -49,6 +51,7 @@ Plain `EXPLAIN`:
 | `detail` | Key facts of the node. |
 | `estimated_rows` | Cost-model output cardinality. `NULL` when not costed. |
 | `estimated_cost` | Unitless weighted cost. Lower is cheaper. `NULL` when not costed. |
+| `depth` | Level in the tree: `0` for the root, one more for each level down. `NULL` on informational rows. |
 
 `EXPLAIN (ANALYZE)` adds:
 
@@ -56,7 +59,7 @@ Plain `EXPLAIN`:
 | --- | --- |
 | `actual_rows` | Rows this operator gave its parent. |
 | `rows_read` | Rows a scan fetched and decoded before filtering. `0` on pipeline operators. |
-| `actual_time_ms` | Total wall-clock time of the whole plan. Root row only; `NULL` elsewhere. |
+| `actual_time_ms` | Wall-clock milliseconds of this operator, with its inputs. On the root row, the whole plan. See [Operator times](#operator-times). |
 | `kv_lookups` | Point lookups on a unique index. |
 | `kv_scan_entries` | KV entries visited by a table scan or index range scan. |
 | `estimate_trace` | JSON: how the row estimate was made. The formula, the rule (such as `equality-heavy`, `like-prefix`, `join-skew-pair`), input rows, and each factor with the statistics it read. `NULL` when the node has no estimate. |
@@ -64,10 +67,25 @@ Plain `EXPLAIN`:
 On a scan, `actual_rows <= rows_read`. The gap is rows rejected by the filter
 folded into the scan.
 
+### Operator times
+
+Only `EXPLAIN (ANALYZE)` times operators. A plain query has no timers.
+
+- The time includes the inputs of the operator. It leaves out the parent's work
+  between two rows, so a row never shows more time than its parent.
+- To find the costly step, subtract the times of a row's inputs from its own.
+- A `filter` row runs inside the scan below it and shows that scan's time.
+- An operator that runs more than once, such as the build input of a hash-join
+  fallback, shows the total of all its runs.
+- The timers cost about 18 ns per row per operator. That is usually under 1 % of
+  the run time. A query whose operators do almost no work per row can run about
+  4 % slower under `ANALYZE`.
+
 ## Row order
 
 Rows come depth-first, parent before child. The first row is the root. Read
-from the last row upward to follow data flow.
+from the last row upward to follow data flow. The `node` column is not
+indented. Use `depth` to find each subtree and to tell siblings apart.
 
 ## Operator nodes
 
@@ -82,7 +100,7 @@ from the last row upward to follow data flow.
 | `aggregate` | `GROUP BY` or an aggregate function | `group=[...], aggs=[...]`; a grouped top k adds `top_k=[<alias> ASC/DESC, k: <n>]` |
 | `having-filter` | `HAVING` | `<expr>` |
 | `sort` | `ORDER BY` not satisfied by scan order, no usable bound | `<col> ASC/DESC, ...` |
-| `topk` | `ORDER BY` bounded by `LIMIT`; keeps `offset + limit` rows. With spill on, it moves to disk only when those rows pass the byte cap | `k: <n>, <col> ASC/DESC, ...` |
+| `topk` | `ORDER BY` bounded by `LIMIT`; keeps `offset + limit` rows. With spill on, it changes to an external sort when those rows pass `spill_threshold_bytes` | `k: <n>, <col> ASC/DESC, ...` |
 | `lock_rows` | `SELECT ... FOR UPDATE`. Below `limit`, above the sort. Locks each candidate, rereads it, rechecks `WHERE` | `for update`, `for update, nowait` or `for update, skip locked` |
 | `limit` | `LIMIT` / `OFFSET` | `<n>` or `<n> offset <m>` |
 | `project` | Final projection | none |
@@ -90,21 +108,24 @@ from the last row upward to follow data flow.
 | `semi-join` | `IN (subquery)` over an indexed inner column | `outer=<col>, inner=<table>.<col>, index=<name>` |
 | `anti-join` | `NOT IN (subquery)`, indexed inner column that is `NOT NULL` | same as `semi-join` |
 | `null-aware-anti-join` | `NOT IN (subquery)`, indexed nullable inner column | same as `semi-join` |
-| `nested-loop-join` | Join without a usable right index or equality key | `on=<expr>, right=<alias>` |
+| `nested-loop-join` | Join without a usable right index or equality key | `on=<expr>, right=<alias>`; a `LATERAL` right side adds `lateral` |
 | `index-nested-loop-join` | Right side has an index on the join key | `on=<expr>, index=<name>, left=<col>, right=<col>` |
-| `hash-join` | Equi-join with an in-memory hash table | `on=<left>=<right>, build=<alias>` |
+| `hash-join` | Equi-join with an in-memory hash table | `on=<left>=<right>, build=<alias>`; a filter pushed to the right table adds `build-filter=` or `probe-filter=` |
 | `merge-join` | Equi-join over ordered inputs | `on=<l>=<r>, right-order=forced-index=<name>` or `right-order=sort` |
-| `derived-table-scan` | Subquery in `FROM`, or an expanded CTE | `alias=<alias>`; a shared CTE result adds `computed_once=<name>` |
+| `derived-table-scan` | Subquery in `FROM`, or an expanded CTE. Its inner plan follows one level deeper | `alias=<alias>`; a shared CTE result adds `computed_once=<name>` |
 | `recursive-union` | A reader of a `WITH RECURSIVE` CTE. The seed and recursive-term plans follow it | CTE name and reader alias |
 | `work-table-scan` | The rows of the previous recursive step | The CTE work table |
 | `values` | A `VALUES` list used as the sole source | `alias=<name>, rows=<n>` |
 | `window` | Window functions, one entry per distinct `(PARTITION BY, ORDER BY)` | `partition=[...] order=[...] functions=[...]` |
-| `function-scan` | Set-returning function in `FROM`, such as `generate_series`. No table access. Constant arguments give an exact `estimated_rows` | `<function>(<args>), alias=<alias>, column=<column>` |
+| `function-scan` | Set-returning function in `FROM`, such as `generate_series`. No table access. Constant arguments give an exact `estimated_rows` | The function and its alias |
 | `union` | `UNION [ALL]` | `all`, or `distinct: hash` |
 | `intersect`, `except` | `INTERSECT [ALL]`, `EXCEPT [ALL]` | `hash`, or `all, hash` |
 | `operand` | One operand of the set operation above it. The rows after it are that operand's plan | `left` or `right` |
 | `constant-source` | `SELECT` without `FROM` | `1 row` |
 | `gather` | Distributed scan split by span | `spans: <n>, remote_leader_fraction: <f>` |
+
+An ordered scan of an [expression index](planner-rules.md#expression-indexes)
+lists its key expressions as `expressions=[...]` in the detail.
 
 Range bound rendering: numeric types show a half-open range
 (`from>=2023, to<2024`). An equality with no computable next value shows
@@ -112,13 +133,13 @@ Range bound rendering: numeric types show a half-open range
 `BYTES` columns, a value at its type's maximum, and a descending column. Both forms
 return the same rows.
 
-On a set-operation row, `, spill` follows `hash` when spill is enabled. It means the
-hash table can move to disk, not that it did. `estimated_rows` on that row is the
+On a set-operation row, `, spill` follows `hash` when spill is enabled, which is the
+default. It means the hash table can move to disk, not that it did. `estimated_rows` on that row is the
 default derived-table estimate. The planner does not estimate the size of a set
 operation.
 
-A FROM-less operand of a set operation shows a one-row
-`function-scan(*single_row*(), ...)`.
+A FROM-less operand of a set operation shows a one-row `function-scan` of
+`*single_row*`.
 
 ### Grouped top k
 
@@ -141,12 +162,23 @@ ORDER BY largest_order DESC LIMIT 5;
 - The result does not change. Ties come back in no fixed order. Add `ORDER BY` keys
   when you need a deterministic order.
 
-### CTE and recursive plans
+### Derived tables, CTEs and recursive plans
 
+- The inner operators of a derived table follow its `derived-table-scan` row,
+  one level deeper. This holds also in joins and for inlined CTEs, so each level
+  of a CTE chain shows its own operators.
+- A derived table on the right side of a join gets its `derived-table-scan` row
+  under the join, before the left input. Use `depth` to tell them apart.
+- Under `ANALYZE`, the wrapper's `rows_read` is `0`. The inner scan shows the
+  storage reads. The wrapper and the inner root show the time of the requests to
+  that query.
 - A CTE read once is inlined. Its reader shows a `derived-table-scan`.
 - A CTE read more than once is computed once. Each reader shows
-  `computed_once=<name>`. The CTE runs in full before a reader gets a row, even
-  under `LIMIT`.
+  `computed_once=<name>`. The inner plan appears once, under the first reader.
+  Later readers show the time of their reads of the kept rows. The CTE runs in
+  full before a reader gets a row, even under `LIMIT`.
+- A `LATERAL` source shows its `lateral` marker on the join, not an inner plan
+  for each left row.
 - A `WITH RECURSIVE` reader shows `recursive-union`, then the seed plan and the
   recursive-term plan with a `work-table-scan`. `EXPLAIN (ANALYZE)` does not count
   the rows of each term separately.
@@ -161,7 +193,8 @@ The engine renderer (`PlanRenderer.cs`) emits these suffixes.
 | `kind=left-outer` | `LEFT JOIN`, or a `RIGHT JOIN` swapped into a left join |
 | `lateral` | The right source is a `LATERAL` source. It runs as a nested loop, in the written join order |
 | `right-filter=<expr>` | Filter pushed to the right input of a nested-loop, index nested-loop or merge join |
-| `build-filter=<expr>` | Filter pushed to the hash build side |
+| `build-filter=<expr>` | Filter pushed to the right table of a hash join, when the right table is the build side |
+| `probe-filter=<expr>` | Filter pushed to the right table of a hash join, when the right table probes (the left side is the build) |
 | `right-index=<name>` | Right input of a hash or nested-loop join reads an index range |
 | `right-in-list=<name>` | Right input reads an `IN`-list index probe |
 
@@ -170,8 +203,11 @@ The engine renderer (`PlanRenderer.cs`) emits these suffixes.
 | Suffix | Meaning |
 | --- | --- |
 | `ran=grace-hash` | Hash join spilled and ran as a Grace hash join |
-| `ran=nested-loop-fallback` | Hash build exceeded its limit (`HashJoinMaxBuildRows`, default 1,000,000) with spill off |
+| `ran=nested-loop-fallback` | Spill is off, and the hash build passed `hash_join_max_build_rows` (default 1,000,000) or `hash_join_max_build_bytes` (default 1 GiB estimated). Also counted in `join.nested_loop_fallbacks` of `SHOW ENGINE STATS` |
 | `ran=nested-loop-rescan` | Nested-loop join reread its right side for every left row |
+| `lateral-runs=<n>` | Left rows for which a `nested-loop-join` ran its `LATERAL` body |
+| `lateral-kept-reads=<n>` | Left rows that read the kept rows of an earlier run with the same left values. Shown only above zero |
+| `lateral-ms=<ms>` | Total time of the `LATERAL` body. Part of the join's `actual_time_ms` |
 | `ran=broadcast` | Distributed hash join broadcast the build side. One `broadcast-span` row follows per span |
 | `probe-memo-hits=<n>` | Index nested-loop join answered `n` probes from its memo. Shown only above zero |
 | `probe-batches=<n>` | Index nested-loop join probed in `n` pages of outer rows. Shown only above zero |
@@ -198,9 +234,11 @@ until the transaction ends.
 | `planning-ms=<ms>` | Time of the bind and plan stages, including subqueries folded during bind |
 | `join-order=cost-based` | The cost-based search chose the order |
 | `join-order=greedy` | The search passed its step budget. A greedy order was built instead |
-| `join-order=heuristic` | The search is off, statistics are not loaded, the join has more than 30 tables, or no order avoids a cross product |
-| `join-order=cached` | A plan-cache hit replayed an earlier order |
-| `join-steps-costed=<n>` | Join steps the search costed. Same count per run for the same query and statistics, so compare it between versions |
+| `join-order=heuristic` | The heuristic chose or repaired the order. The search is off, statistics are not loaded, the join has more than 30 tables, or no order avoids a cross product |
+| `join-steps-costed=<n>` | Join steps the search costed. Same count per run for the same query and statistics, so compare it between versions. `0` for a skipped search |
+
+`EXPLAIN` does not read the plan cache, so `plan-info` shows the order a new
+search picks.
 
 ## Informational rows
 
@@ -220,16 +258,18 @@ response is authoritative.
 
 ## Join plans
 
-- A join row shows only its left input as the next row. The right input has no
-  row of its own.
+- A join row shows its left input as the next row. A stored table on the right
+  side has no row of its own. A derived table on the right side gets a
+  `derived-table-scan` row with its inner plan.
 - The join row's storage counters describe the work on its right side.
 - `nested-loop-join` reads a base-table right side once and keeps its rows, so
   `rows_read` is the right rows one time. It reads nothing when the left side is
   empty.
 - `nested-loop-join` rereads the right side for each left row in two cases: the
   right-side filter calls a volatile function, or spill is off and the right side
-  exceeds `HashJoinMaxBuildRows`. Then `rows_read` is left rows × right rows, and the
-  detail shows `ran=nested-loop-rescan`.
+  passes `hash_join_max_build_rows` or `hash_join_max_build_bytes`. Then
+  `rows_read` is left rows × right rows, and the detail shows
+  `ran=nested-loop-rescan`.
 - `index-nested-loop-join` probes a page of outer rows at a time. The distinct keys
   of a page cost one batched index read and one batched row read.
 - Unique probes add one `kv_lookups` per distinct non-NULL key. Non-unique probes add
@@ -239,7 +279,7 @@ response is authoritative.
   `rows_read` counts the right rows fetched, before the right-side filter.
 - A `function-scan` reads nothing from storage. Its `actual_rows` counts generated
   rows.
-- `hash-join` counts one read of the right side.
+- `hash-join` counts one read of the right side, whether it builds or probes.
 - `merge-join` adds the reads of its ordered right input.
 - The root of a join plan is the last join. Grouping, sorting, final filters,
   projection and `LIMIT` after the last join have no separate row.
@@ -258,7 +298,7 @@ The filter is evaluated inside the scan loop:
 - The `filter` row's `actual_rows` is the count that passed.
 - Its `kv_lookups` and `kv_scan_entries` are `0`. Storage cost belongs to the
   scan row below.
-- Its `actual_time_ms` is `NULL` unless it is the root.
+- Its `actual_time_ms` is the time of the scan below it.
 
 ## Estimates
 
@@ -295,6 +335,9 @@ when estimated entries reach the 40 % breakeven.
 | `window` with `spilled` above 0 | A partition passed the spill threshold | Narrow the `WHERE` |
 | `filter` above `gin-scan`, high `rows_read` | The GIN candidates are a superset of the matches | Expected. Add a more selective JSONB conjunct |
 | `ran=grace-hash` | Hash build side larger than its limit | Filter the build side, or index for a nested-loop or merge join |
+| `ran=nested-loop-fallback`, rising `join.nested_loop_fallbacks` | Spill is off and the hash build passed its row or byte limit | Turn spill on, filter the build side, or index the right join key |
+| One row's `actual_time_ms` far above its inputs' times | That operator does the work, such as a sort or a join | Fix that step first |
+| `derived-table-scan` with high time, inner `table-scan` | The derived query or CTE scans a whole table | Filter inside the derived query, and index that filter |
 | `computed_once=` reader under a `LIMIT`, high `rows_read` | The shared CTE runs in full before any reader gets a row | `NOT MATERIALIZED` when readers need only part of the result |
 | Join marked `lateral`, slow | The lateral body runs for each left row | Filter the left side first |
 | A `recursive-union` query fails with `CADB0560` | The recursion passed its step or row limit | Add a stopping predicate |
@@ -365,8 +408,20 @@ analyze  index-nested-loop-join  on=o.customer_id=c.id, index=orders_idx  6     
 analyze  table-scan              table=customers                          4            4          0           4
 ```
 
+`EXPLAIN (ANALYZE)` of a range scan that a `LIMIT` stops early. The `limit` time
+is the whole plan, and the scan time is part of it:
+
+```text
+stage    node              detail                               actual_rows  rows_read  actual_time_ms  kv_scan_entries
+analyze  limit             5                                    5            0          16.8            0
+analyze  index-range-scan  index=year_idx, from>=2022, to<2023  5            5          16.2            5
+```
+
 Sources: https://camusdb.github.io/docs/explain,
 https://camusdb.github.io/docs/query-planner-internals,
 https://camusdb.github.io/docs/sql-queries (WITH queries),
 https://camusdb.github.io/docs/joins-and-subqueries (LATERAL and VALUES sources),
-https://camusdb.github.io/docs/spill-to-disk
+https://camusdb.github.io/docs/spill-to-disk,
+https://camusdb.github.io/docs/engine-stats (join fallbacks),
+https://camusdb.github.io/docs/sql-indexes (expression indexes),
+https://camusdb.github.io/docs/sql-fromless-select

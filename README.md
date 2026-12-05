@@ -13,11 +13,11 @@ matches. The skills summarize the
 
 | Skill | Use it to |
 | --- | --- |
-| [`camusdb-schema-design`](skills/camusdb-schema-design/SKILL.md) | Design or review tables, primary keys, indexes, data types, foreign keys, sequences, and TTL. Avoid hotspots under key-range sharding. |
-| [`camusdb-sql`](skills/camusdb-sql/SKILL.md) | Write correct CamusDB SQL, including CTEs, `LATERAL`, joined writes, intervals, correlated subqueries, and JSONB. Port SQL from PostgreSQL or MySQL. Look up scalar functions. |
-| [`camusdb-transactions`](skills/camusdb-transactions/SKILL.md) | Write transactional code: serializable isolation, client retries, transaction limits, priority, and historical reads. |
-| [`camusdb-query-performance`](skills/camusdb-query-performance/SKILL.md) | Make a slow query fast with `EXPLAIN`, statistics, covering indexes, and the result cache. |
-| [`camusdb-troubleshooting`](skills/camusdb-troubleshooting/SKILL.md) | Explain a `CADBxxxx` error and fix it. Diagnose a slow or stuck workload. |
+| [`camusdb-schema-design`](skills/camusdb-schema-design/SKILL.md) | Design or review tables, primary keys, indexes (including expression indexes), data types, defaults, views, foreign keys, sequences, and TTL. Avoid hotspots under key-range sharding. |
+| [`camusdb-sql`](skills/camusdb-sql/SKILL.md) | Write correct CamusDB SQL, including CTEs, `LATERAL`, joined writes, writes through views, intervals, time zones, correlated subqueries, and JSONB. Port SQL from PostgreSQL or MySQL. Look up scalar functions. |
+| [`camusdb-transactions`](skills/camusdb-transactions/SKILL.md) | Write transactional code: serializable isolation, wait-die locking, client retries, transactional DDL, statement timeouts, transaction limits, priority, and historical reads. |
+| [`camusdb-query-performance`](skills/camusdb-query-performance/SKILL.md) | Make a slow query fast with `EXPLAIN (ANALYZE)`, statistics, covering and expression indexes, spill to disk, and the result cache. |
+| [`camusdb-troubleshooting`](skills/camusdb-troubleshooting/SKILL.md) | Explain a `CADBxxxx` error and fix it. Diagnose a slow or stuck workload, and find or end a stuck transaction. |
 | [`camusdb-dotnet`](skills/camusdb-dotnet/SKILL.md) | Use the .NET driver, Dapper, and EF Core with CamusDB. |
 | [`camusdb-typescript`](skills/camusdb-typescript/SKILL.md) | Use the TypeScript connector. Call the HTTP API from any language. |
 | [`camusdb-vector-search`](skills/camusdb-vector-search/SKILL.md) | Store embeddings and run nearest-neighbor queries. |

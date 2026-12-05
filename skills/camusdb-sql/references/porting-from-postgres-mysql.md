@@ -21,7 +21,8 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | Copied SQL with a non-breaking space or a byte-order mark | `CADB0406`. Replace it with a normal space. |
 | `$$ ... $$` dollar quotes for a string | Only for an inline C# body. See `camusdb-csharp-extensions`. |
 | `'{a,b}'` array text | `ARRAY['a', 'b']`. A `jsonb` path or key list does accept `'{a,b}'`. |
-| `ARRAY[1, 2.5]` | Cast to one type: `ARRAY[1.0, 2.5]` or `ARRAY[CAST(1 AS FLOAT64), 2.5]`. |
+| `ARRAY[1, 2.5]` | Supported. The elements take a common type, here `FLOAT64`. |
+| `ARRAY[1, '2']` (PostgreSQL) | `CADB0400`. A quoted literal does not become a number. Write `ARRAY[1, CAST('2' AS INT64)]`. |
 
 ## Queries
 
@@ -29,7 +30,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | --- | --- |
 | `SELECT a b FROM t` (bare column alias) | `SELECT a AS b FROM t`. |
 | `LIMIT 10, 20` (MySQL) | `LIMIT 20 OFFSET 10`. |
-| `COUNT(DISTINCT x)` | Not supported. `SELECT COUNT(*) FROM (SELECT DISTINCT x FROM t) d`. |
+| `COUNT(DISTINCT x)` | Syntax error (`CADB0406`). `SELECT COUNT(*) FROM (SELECT DISTINCT x FROM t) d`. |
 | `SELECT DISTINCT a, COUNT(*) ... GROUP BY a` | Drop `DISTINCT`. A group is already distinct. |
 | `SELECT name, COUNT(*) FROM t` (MySQL loose group) | Add `GROUP BY name`. |
 | `SELECT 1 WHERE cond` | Supported. `FALSE` or `NULL` returns no row. `cond` must be boolean. |
@@ -86,6 +87,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `tags @> ARRAY['x']`, `<@` on an array | Not supported. `'x' = ANY (tags)` or `array_contains(tags, 'x')`. These operators work on `jsonb`. |
 | `ANY (tags) = x` (quantifier on the left) | `x = ANY (tags)`. |
 | `table AS OF SYSTEM TIME` inside `BEGIN` (CockroachDB) | A plain historical read runs in autocommit only. It works as the source of `INSERT ... SELECT` or CTAS. |
+| `AS OF SYSTEM TIME` on a subquery, a CTE, or one `UNION` operand | `CADB0409`. Write it once, on the outer query. |
 | `FROM t@{FORCE_INDEX=idx}` (Spanner) | Same form: `FROM t@{FORCE_INDEX=idx}`. See `camusdb-query-performance`. |
 
 ## Writes
@@ -98,7 +100,8 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `UPDATE a JOIN b SET ...` (MySQL) | Write `UPDATE a SET ... FROM b WHERE b.k = a.k`. |
 | `DELETE FROM t USING u WHERE ...` (PostgreSQL) | Supported. A multiply matched row is deleted once. |
 | `DELETE t FROM t JOIN u ...` (MySQL) | Write `DELETE FROM t USING u WHERE u.k = t.k`. |
-| `UPDATE ... FROM ... LIMIT`, `RETURNING *` in a joined write | Not supported. List target columns in `RETURNING`. |
+| `UPDATE ... FROM ... LIMIT`, `RETURNING *` in a joined write | Not supported. List target columns in `RETURNING`. `LIMIT` also fails when the target has an alias. |
+| `SET col = DEFAULT` | Supported in `UPDATE` and `ON CONFLICT DO UPDATE`, except for a sequence default (`CADB0533`). |
 | A table or column named `using` or `lateral` | Both words are reserved. Quote them with backticks. |
 | `UPDATE ... ORDER BY ... LIMIT` (MySQL) | `LIMIT n` is accepted. `ORDER BY` and `OFFSET` in `UPDATE`/`DELETE` are not supported. |
 | `UPDATE t SET v = 1, v = 2` | Fails with `CADB0403`. |
@@ -131,8 +134,10 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `CREATE VIEW v AS SELECT a + 1 FROM t` | Alias every expression. |
 | `CREATE VIEW v AS SELECT *, extra FROM t` | Not allowed. List the columns. |
 | `CREATE OR REPLACE VIEW` that removes or renames a column | `CADB0529`. Drop and create the view again. |
-| `INSERT`/`UPDATE`/`DELETE` through a view | Not implemented. Every view is read-only (`CADB0525`). |
-| `INSTEAD OF` trigger, rule | Not supported. |
+| `INSERT`/`UPDATE`/`DELETE` through a view | Supported for a simple view over one table. Other views fail with `CADB0525`. See "Write through a view" in [statements.md](statements.md). |
+| `WITH CHECK OPTION` | Enforced (`CADB0527`), also for a `NULL` condition. |
+| `INSTEAD OF` trigger, rule | Not supported. A view you cannot write through is read-only. |
+| `ON CONFLICT` or `UPDATE ... FROM` on a view | `CADB0533`. Write to the table. |
 | `WITH (security_invoker = true)` | Not supported. Views run as the owner. |
 | `CREATE TEMP VIEW` | Not supported. |
 | A view body with `WITH` | Supported. Each CTE reference is stored as a derived table and runs separately. |
@@ -153,6 +158,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `ALTER DATABASE a RENAME TO b` | Supported. `RENAME DATABASE a TO b` also works. |
 | `CREATE TABLE ... COMMENT = 'x'` (MySQL) | `COMMENT 'x'` with no `=`. |
 | `COMMENT ON CONSTRAINT`, comment on a primary-key index | Not supported. |
+| `COMMENT ON VIEW`, `COMMENT ON MATERIALIZED VIEW` | Supported. |
 | `COMMENT ON COLUMN email IS ...` | Qualify it: `COMMENT ON COLUMN users.email IS ...`. |
 
 ## Types and casts
@@ -161,6 +167,8 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | --- | --- |
 | `NUMERIC(10, 2)`, `DECIMAL(10, 2)` | `NUMERIC` (fixed precision 38, scale 9). |
 | `x::text`, `x::int`, `x::double` | Supported. `CAST(x AS double)` too. `x::int` checks the 32-bit range. |
+| `x::float8`, `x::timestamptz` | `CADB0400`. Write `float64`, `datetime`. |
+| `CAST(x AS VARCHAR(10))` to cut text | Supported, as in PostgreSQL. Keeps the first 10 code points. `BYTES(N)` keeps `N` bytes. |
 | `BIGINT`, `DOUBLE PRECISION` | Supported aliases of `INT64` and `FLOAT64`. `INT16` and `INT32` are not. |
 | `INT` or `SMALLINT` expecting a 64-bit range (old CamusDB) | New columns and casts check 32-bit and 16-bit ranges (`CADB0420`). Use `BIGINT` for wider values. |
 | `SERIAL` expecting 32 bits (PostgreSQL) | `SERIAL` and `BIGSERIAL` are both `INT64`. |
@@ -197,7 +205,8 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `NULLIF(a, b)` | Supported. The result has the type of `a`. |
 | `IF(c, a, b)` (MySQL) | Supported. It evaluates only the selected result. |
 | `IFNULL`, `NVL`, `COALESCE` | All supported. They stop at the first non-`NULL` value. All arguments need a common type, even unused: `COALESCE(1, 'a')` fails. |
-| `GREATEST`, `LEAST`, `LPAD`, `SPLIT_PART`, `STRING_AGG`, `GROUP_CONCAT`, `ARRAY_AGG` | Not documented. |
+| `GREATEST`, `LEAST` | Supported, with PostgreSQL rules: `NULL` arguments are skipped. MySQL returns `NULL` if any argument is `NULL`. |
+| `LPAD`, `SPLIT_PART`, `STRING_AGG`, `GROUP_CONCAT`, `ARRAY_AGG` | Not documented. |
 | `char_length(x)` | `length(x)`. It counts code points, as in PostgreSQL. |
 | `POSITION(a IN b)`, `STRPOS(b, a)`, `substr(x, s, n)` | Supported. A start below 1 follows PostgreSQL. |
 | `ln`, `log`, `log10`, `exp` | Supported. `log(base, x)` takes the base first, as in PostgreSQL. GoogleSQL `LOG(x, base)` differs. |
@@ -219,6 +228,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `sin`, `cos`, `atan2`, `sind`, `cosd`, `radians`, `degrees`, `pi()` | Supported. Return `FLOAT64`. |
 | `DATEDIFF(a, b)` (MySQL) | `date_diff(start, end, 'day')`. Mind the argument order. |
 | `date_trunc('month', x)` | Same order. Returns `DATETIME` in UTC. |
+| `date_trunc('day', ts AT TIME ZONE 'X')`, `CONVERT_TZ` | `AT TIME ZONE` and `CONVERT_TZ` are not documented. Write `date_trunc('day', ts, 'X')`. `date_part` and `to_char` also take a zone. |
 | `UNIX_TIMESTAMP(x)`, `FROM_UNIXTIME(s)`, `to_timestamp(s)` | Supported. |
 | `to_char(123, '999')` | Not supported. Only dates format with patterns. |
 | `str_to_date(...)` compared with a `DATE` column | Returns `DATETIME`. The date compares as midnight UTC. To get a `DATE`, wrap it in `CAST(... AS date)`, or use `to_date(text, pattern)`. |

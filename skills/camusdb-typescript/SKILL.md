@@ -1,6 +1,6 @@
 ---
 name: camusdb-typescript
-description: Writes and reviews TypeScript or JavaScript (Node.js) code that uses CamusDB through the `camusdb` npm package, and code in any other language that calls the CamusDB HTTP API or gRPC API directly. Use when code imports CamusClient, camus, withRetry, isRetryable, CamusError, CamusErrorCode, ColumnType, CamusPipeline, or CamusTransportPool from 'camusdb', or calls endpoints such as /execute-sql-query, /execute-sql-non-query, /start-transaction, /prepare-sql-statement, /login, or the CamusSql gRPC service, or hits CADB0824, CADB0556, or CADB0520. Covers client options and connection strings, query/execute/queryStream, typed parameters, JSONB and jsonbAsText, INTERVAL results, and result shapes, transaction(...), withRetry(...), failed statements, pipelines, call(...) for C# extension procedures, nodeStats, OpenTelemetry, CADB error codes, prepared statements, bearer tokens, request limits, and curl examples.
+description: Writes and reviews TypeScript or JavaScript (Node.js) code that uses CamusDB through the `camusdb` npm package, and code in any other language that calls the CamusDB HTTP API or gRPC API directly. Use when code imports CamusClient, camus, withRetry, isRetryable, CamusError, CamusErrorCode, ColumnType, CamusPipeline, or CamusTransportPool from 'camusdb', or calls endpoints such as /execute-sql-query, /execute-sql-non-query, /start-transaction, /prepare-sql-statement, /login, or the CamusSql gRPC service, or hits CADB0824, CADB0556, CADB0520, CADB0849, or CADB0562. Covers client options and connection strings, query/execute/queryStream, typed parameters, JSONB and jsonbAsText, INTERVAL and CamusInterval, and result shapes, transaction(...), withRetry(...), failed statements, pipelines, call(...) for C# extension procedures, nodeStats, OpenTelemetry, CADB error codes, prepared statements, bearer tokens, request limits, and curl examples.
 ---
 
 # CamusDB for TypeScript and HTTP clients
@@ -137,7 +137,8 @@ Result values:
 - `DATE` and `DATETIME` return UTC `Date` objects (millisecond precision).
 - `BYTES` returns `Uint8Array`. Unpack vectors with `CamusVector.toFloats(...)`.
 - `JSONB` returns the parsed value, or the text form with `jsonb: 'text'`.
-- `INTERVAL` returns an ISO-8601 `string`, such as `P1Y2M3DT4H5M6.5S` (zero is `PT0S`). A column cannot hold an interval.
+- `INTERVAL` returns an ISO-8601 `string`, such as `P1Y2M3DT4H5M6.5S` (zero is `PT0S`). Parse it with `CamusInterval.parse(...)`. A column cannot hold an interval.
+- Bind a `CamusInterval` or `camus.interval('PT1H')`, and write `CAST(@p AS INTERVAL)` in SQL. The parameter travels as text.
 
 ### JSONB
 
@@ -180,14 +181,16 @@ await client.transaction(async (txn) => {
 });
 ```
 
-- `transaction(work, { maxAttempts?, transactionOptions?, signal? })` commits on return and rolls back on throw.
+- `transaction(work, { maxAttempts?, transactionOptions?, signal? })` commits on return and rolls back on throw. It returns the value of `work`.
 - It replays the whole function on `CADB0502`, `CADB0504`, or `CADB0505`. Default `maxAttempts` is 5.
 - The function can run more than once. Do not send email or charge cards inside it.
 - `CADB0509` is resolved inside `commit()` by re-issuing the same commit. It is never replayed.
+- If an autocommit write returns `CADB0509`, check whether it was applied before you send it again.
 - Use `beginTransaction(options?)` when the work spans several functions. Use `await using` so an unfinished transaction rolls back.
 - Wrap your own idempotent work with `withRetry(async (attempt) => ..., { maxAttempts, signal })`.
 - Use `isRetryable(error)` in a custom loop.
 - Use `txn.pipeline()` to send several statements as one exchange. See [references/connector-api.md](references/connector-api.md).
+- In `SNAPSHOT_TRANSACTION_OPTIONS` or any `mode: 'ReadOnly'` transaction, a write, `nextval()`, or `setval()` fails with `CADB0849` and aborts the transaction.
 
 ### A failed statement ends the transaction
 
@@ -198,6 +201,7 @@ Earlier writes of that transaction cannot commit.
 - A later statement or commit on that transaction fails with `CADB0400` ("Unknown transaction").
 - `CADB0824` (`TransactionRollbackOnly`) is the engine code for this state. Treat both codes as "this transaction is gone".
 - `txn.rollback()` after the failure is safe. It succeeds and does nothing.
+- In the current release, a statement that fails to parse (`CADB0406`) does not abort the transaction. Roll back after any error anyway.
 
 Do not catch a statement error in a `transaction(...)` body and continue.
 The commit then fails with `CADB0400`, which `isRetryable` rejects, so a swallowed `CADB0502` is never replayed.
@@ -261,6 +265,8 @@ try {
 | `CADB0518` | Login refused: busy or rate limited | The driver retries three times first; then back off |
 | `CADB0556` | Buffered result too large | Use `queryStream()` or page the result |
 | `CADB0847` | Snapshot too old: retention removed the history | Do not retry the same snapshot. Begin a new transaction |
+| `CADB0849` | Write in a read-only transaction | The transaction is aborted. Use a read-write transaction |
+| `CADB0562` | Statement ran past `statement_timeout_ms` | Autocommit rolled back. In a transaction, roll back first. Make the statement cheaper |
 | `CADB0001` | Endpoint unreachable (client side) | Safe to retry elsewhere |
 
 ## Raw HTTP API
@@ -283,7 +289,7 @@ curl -s -X POST http://localhost:5095/execute-sql-query \
 - Explicit transactions use `/start-transaction`, then pass `txnIdPT` and `txnIdCounter` on each request.
 - With authentication on, `POST /login` returns a bearer token. Send `Authorization: Bearer <token>`.
 - `/update` and `/delete` refuse a request with no filter (`CADB0400`, HTTP 400).
-- The SQL query, streaming-query, non-query, and DDL endpoints return `CADB0400` for malformed JSON,
+- Every endpoint that reads a JSON body returns `CADB0400`, HTTP 400, for malformed JSON,
   including an escaped lone surrogate half. The message gives the JSON path and byte position.
 - A repeated key in the `values` of `/insert` or `/update` fails with `CADB0403`, HTTP 400.
 
@@ -292,7 +298,7 @@ Read [references/grpc-api.md](references/grpc-api.md) before you build a gRPC cl
 
 ## Common mistakes
 
-- Binding an ObjectId as a plain string. A `string` infers `STRING`; use `camus.id(...)` or `CamusObjectId`.
+- Binding an ObjectId as a plain string in a filter. Text that does not parse matches no row. Use `camus.id(...)`, which checks the text before sending.
 - Binding a UUID as a plain string. Use `camus.uuid(...)`.
 - Binding money as a JavaScript `number`. It binds as `INT64` or `FLOAT64`; use `camus.numeric('19.99')`.
 - Doing arithmetic on `NUMERIC` results as numbers. They are decimal strings.
@@ -319,9 +325,9 @@ Read [references/grpc-api.md](references/grpc-api.md) before you build a gRPC cl
 
 ## References
 
-- [references/connector-api.md](references/connector-api.md): every `CamusClient` option, method, helper, and export, plus pipelines, node stats, OpenTelemetry, extensions, and client limits.
-- [references/http-api.md](references/http-api.md): REST endpoints, `ColumnValue` encoding, `JSONB` values and `jsonbAsText`, response shapes, transactions, prepared statements and handle lifetime, tokens, curl examples.
-- [references/grpc-api.md](references/grpc-api.md): gRPC services, `Value` encoding, `BatchExecute`, prepared statements, retry trailers.
+- [references/connector-api.md](references/connector-api.md): every `CamusClient` option, method, helper, and export, plus `WITH` statements, intervals, pipelines, node stats, OpenTelemetry, extensions, and client limits.
+- [references/http-api.md](references/http-api.md): REST endpoints, `ColumnValue` encoding, `JSONB` values and `jsonbAsText`, response shapes, status codes, transactions and `commitTimestamp`, statement timeout, prepared statements and handle lifetime, tokens, curl examples.
+- [references/grpc-api.md](references/grpc-api.md): gRPC services, `Value` encoding, `BatchExecute` and frame limits, commit timestamp, prepared statements, status codes, retry trailers.
 
 Public docs:
 
@@ -331,6 +337,8 @@ Public docs:
 - https://camusdb.github.io/docs/connection-model
 - https://camusdb.github.io/docs/prepared-statements
 - https://camusdb.github.io/docs/serializable-retries
+- https://camusdb.github.io/docs/sql-routing-advice
+- https://camusdb.github.io/docs/settings-reference#statement-timeout
 - https://camusdb.github.io/docs/sql-authentication
 - https://camusdb.github.io/docs/json
 - https://camusdb.github.io/docs/data-types

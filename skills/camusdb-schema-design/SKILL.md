@@ -1,15 +1,14 @@
 ---
 name: camusdb-schema-design
-description: Designs and reviews CamusDB schemas. Covers CREATE TABLE, primary keys, CREATE INDEX with INCLUDE covering columns, GIN indexes, DROP INDEX, column types (OID, UUID, INT64, BIGINT, INT, SMALLINT, NUMERIC, STRING(N), CHAR(N), BYTES, DATETIME, ARRAY, JSONB; INTERVAL is expression-only), defaults such as gen_id(), gen_uuid_v4() and gen_uuid_v7(), CHECK and FOREIGN KEY constraints, CREATE SEQUENCE, SERIAL and identity columns, STORAGE strategies for large values, row-level TTL (ttl_expiration_expression), and COMMENT ON. Applies the CamusDB best practices for hotspots under hash routing and key_range_sharding. Use when writing or changing CamusDB DDL or a migration, when choosing a primary key, an index, or a column type, when auditing an existing schema or migration file (review mode), or when DDL fails with CADB0400, CADB0302, CADB0414, CADB0415, CADB0416, CADB0530 or CADB0533, or writes hit CADB0418, CADB0420, CADB0421, CADB0502 on a hot row or CADB0506 from too many index mutations.
+description: Designs and reviews CamusDB schemas. Covers CREATE TABLE, primary keys, CREATE INDEX with INCLUDE, expression indexes such as ((lower(email))), GIN indexes, DROP INDEX, column types (OID, UUID, INT64, INT, SMALLINT, NUMERIC, STRING(N), BYTES, DATETIME, ARRAY, JSONB; INTERVAL is expression-only), DEFAULT expressions such as gen_id() and gen_uuid_v7(), CHECK and FOREIGN KEY constraints, sequences and identity columns, views and WITH CHECK OPTION, transactional DDL, STORAGE strategies, row-level TTL, and COMMENT ON. Applies the CamusDB best practices for hotspots under hash routing and key_range_sharding. Use when writing or changing CamusDB DDL or a migration, choosing a primary key, index, or column type, auditing a schema or migration file (review mode), or when DDL fails with CADB0400, CADB0302, CADB0414, CADB0415, CADB0416, CADB0423, CADB0530, CADB0533 or CADB0538, or writes hit CADB0418, CADB0420, CADB0421, CADB0502 on a hot row or CADB0506 from too many index mutations.
 ---
 
 # CamusDB schema design
 
 Use this skill to design a new CamusDB schema, or to review an existing one.
 CamusDB is a distributed NewSQL database. Its placement model differs from
-PostgreSQL and MySQL. A key that is fine there can create a hotspot here.
-Every rule below comes from the CamusDB docs. Do not add a feature that the
-docs do not describe.
+PostgreSQL and MySQL: a key that is fine there can create a hotspot here.
+Every rule below comes from the CamusDB docs. Add no undocumented feature.
 
 The skill has two modes:
 
@@ -21,24 +20,22 @@ The skill has two modes:
 
 1. Find the routing mode. Hash routing is the default. A cluster records its
    mode once, when it is created. On a running cluster, check
-   `key_range_sharding` in `SHOW VARIABLES`. For a new cluster, read
-   `key_range_sharding` in `config.yml` and `CAMUS_KEY_RANGE_SHARDING`. If you
-   cannot tell, ask. If no answer comes, design for key-range sharding. That
-   design also works under hash routing.
+   `key_range_sharding` in `SHOW VARIABLES`. For a new cluster, read it in
+   `config.yml` and `CAMUS_KEY_RANGE_SHARDING`. If you cannot tell, ask. If no
+   answer comes, design for key-range sharding; it also works under hash routing.
 2. List the queries and the write rate of each table. Name the filter columns
    and the `ORDER BY` of each hot query.
 3. Choose the primary key. Use the table in [Primary keys](#primary-keys).
-4. Choose each column type. Read
-   [references/data-types.md](references/data-types.md) for aliases, limits,
-   and literal formats.
+4. Choose each column type. Read [references/data-types.md](references/data-types.md)
+   for aliases, limits, defaults, and literal formats.
 5. Add a secondary index only for a real query. Put a column with a good spread
-   first. Add `INCLUDE (...)` for a hot read path.
+   first. Add `INCLUDE (...)` for a hot read path. Use an expression index for a
+   computed filter, such as `lower(email)`.
 6. Add constraints: `NOT NULL`, `CHECK`, unique keys, and foreign keys. Weigh
    the write cost of each foreign key.
 7. Check the row layout: large values, columns that change often, hot rows.
    Use row-level TTL for data that expires. Add `COMMENT` clauses.
-8. Write the DDL. Check the syntax in
-   [references/ddl-syntax.md](references/ddl-syntax.md).
+8. Write the DDL. Check the syntax in [references/ddl-syntax.md](references/ddl-syntax.md).
 9. Tell the user how to verify: `SHOW CREATE TABLE`, `SHOW INDEXES FROM t`,
    `EXPLAIN (ANALYZE)` on the hot queries, and `SHOW RANGES FROM TABLE t`.
 
@@ -53,8 +50,8 @@ The skill has two modes:
 5. Report the findings in a table: ID, severity, location, problem, fix.
    Give the fix as CamusDB SQL. Use the severities and the report format in
    the checklist file.
-6. Order the findings by severity. Put statements that CamusDB rejects first.
-7. End with a short list of the checks that passed, so the user sees coverage.
+6. Order the findings by severity, rejected statements first. End with the
+   checks that passed, so the user sees coverage.
 
 ## How CamusDB places data
 
@@ -64,9 +61,8 @@ The skill has two modes:
 - **Key-range sharding** routes each key space by key order. The rows, the
   large values, and each secondary index are separate key spaces. Each starts
   as one range and can split into ranges on different partitions.
-- CamusDB stores a row under an internal row id, not under the primary key.
-  The row id is an ObjectId with a timestamp prefix.
-- The primary key is a unique index that maps each key to its row id.
+- CamusDB stores a row under an internal row id (an ObjectId with a timestamp
+  prefix). The primary key is a unique index that maps each key to that id.
 - With key-range sharding, new rows always go to the newest range of the row
   space. The primary key choice spreads the primary index and the secondary
   indexes only.
@@ -129,7 +125,8 @@ Key rules:
 
 - Primary key columns are always `NOT NULL`, even when the DDL omits it.
 - A primary key does not support `INCLUDE`.
-- An `ARRAY(T)` column cannot be in a primary key.
+- An `UPDATE` cannot change a primary key column (`CADB0400`). Delete the row
+  and insert it again. Pick keys whose values never change.
 - `DESC` works only on fixed-width types. A `DESC` `STRING` or `BYTES` key
   column fails with `InvalidInput`.
 
@@ -151,10 +148,9 @@ A low-cardinality column such as `kind` spreads writes only across its values.
 
 Use a covering index on a hot read path. The keyword is `INCLUDE`, not
 `STORING`: `CREATE INDEX i ON match_events (kind, created_at) INCLUDE (score)`.
-`EXPLAIN` shows `index-only=true` for a covered scan. `EXPLAIN (ANALYZE)` shows
-`rows_read = 0`.
+`EXPLAIN` shows `index-only=true`, and `EXPLAIN (ANALYZE)` shows `rows_read = 0`.
 
-Index rules:
+Index rules (see [Indexes](https://camusdb.github.io/docs/sql-indexes)):
 
 - Add an index only for a real query. Each index adds one mutation per insert
   and per delete. An update of an indexed column also writes the index.
@@ -164,15 +160,17 @@ Index rules:
 - A predicate on an included column is a filter, not an index bound.
 - `ORDER BY` must match a left prefix of the index, with the same directions.
   CamusDB scans an index forward only.
-- An `ARRAY(T)` column cannot be an index key. It can be an `INCLUDE` column.
-- A `JSONB` column cannot be an ordered index key. Use a GIN index:
-  `CREATE INDEX i ON t USING GIN (doc)`.
+- An `ARRAY(T)` column cannot be a primary key or index key column
+  (`CADB0400`, even on an empty table). It can be an `INCLUDE` column.
+- A `JSONB` column cannot be an ordered index key. Use a GIN index,
+  `CREATE INDEX i ON t USING GIN (doc)`, or index one field.
+- An expression index stores a computed key: `CREATE UNIQUE INDEX u_email ON
+  users ((lower(email)))`. Queries must repeat the expression. A clock function
+  or a subquery fails with `CADB0423`. See [ddl-syntax.md](references/ddl-syntax.md#expression-indexes).
 - Drop an index with `DROP INDEX name ON t`, `DROP INDEX t.name`, or
   `ALTER TABLE t DROP INDEX name`. Each form takes `IF EXISTS`. A bare
   `DROP INDEX name` is refused. To change `INCLUDE`, drop the index and create
   it again.
-
-See [Indexes](https://camusdb.github.io/docs/sql-indexes).
 
 ## Column types
 
@@ -181,28 +179,31 @@ The rules that matter most:
 
 - `UUID` for UUIDs, `OID` for ObjectIds. Both are compact and indexable.
 - `NUMERIC` for money. It has fixed precision 38 and scale 9.
-  `NUMERIC(10, 2)` is rejected.
-- `STRING(N)` and `BYTES(N)` are maximums. A longer value fails with
-  `CADB0302 ValueTooLong`. CamusDB never truncates. `STRING(N)`, `CHAR(N)`, and
-  `VARCHAR(N)` count Unicode code points. `CHAR(N)` does not pad.
+  `NUMERIC(10, 2)` fails with `CADB0533`.
+- `STRING(N)` and `BYTES(N)` are maximums. A longer write fails with
+  `CADB0302 ValueTooLong`. Only an explicit `CAST(x AS STRING(N))` cuts a value.
+  `STRING(N)`, `CHAR(N)`, and `VARCHAR(N)` count code points. `CHAR(N)` does not pad.
 - A bare `STRING` allows 2,621,440 code points. A bare `BYTES` allows
   10,485,760 bytes.
 - Text sorts in binary UTF-16 order. There is no `COLLATE`.
-- `SMALLINT` (16-bit range) and `INT`/`INTEGER` (32-bit range) store `INT64` but
-  refuse values outside their range with `CADB0420`. Use `BIGINT` or `INT64` for
-  ids, counters, and epoch milliseconds. Columns made before this rule keep the
-  unbounded range.
+- `SMALLINT` (16-bit) and `INT`/`INTEGER` (32-bit) store `INT64` but refuse values
+  outside their range with `CADB0420`. Use `BIGINT` or `INT64` for ids, counters,
+  and epoch milliseconds. Columns made before this rule keep the full range.
 - `DATETIME` is an instant in UTC. `TIMESTAMP` is an alias.
 - `INTERVAL` is expression-only. No column, CTAS, or materialized view stores it.
 - `ARRAY(T)` holds scalars only. No nested arrays, no `ARRAY(NUMERIC)`, and no
   `ARRAY(JSONB)`. An array of documents is one `JSONB` document.
 - `INT64` overflow fails with `CADB0420`. `FLOAT64` and `FLOAT32` overflow
   fails with `CADB0421`. Neither wraps or becomes infinity.
+- A `DEFAULT` can be a deterministic expression, evaluated once by the DDL. A
+  volatile default must be one zero-argument call, such as `gen_id()` or
+  `now()`. A default the column type cannot hold fails with `CADB0400`.
 
 Choose `JSONB` (alias `JSON`) to query inside a document, and `STRING` to keep
 the exact input text. `JSONB` sorts keys and rejects invalid JSON (`CADB0418`).
-It cannot be a key, `UNIQUE`, or foreign-key column. Copy a value to a typed
-column to sort on it or enforce it. See [JSON](https://camusdb.github.io/docs/json).
+It cannot be a key, `UNIQUE`, or foreign-key column. To sort on a field or keep
+it unique, index `((doc ->> 'k'))`. A foreign key needs a typed column. See
+[JSON](https://camusdb.github.io/docs/json).
 
 ## Rows, large values, and hot rows
 
@@ -231,10 +232,11 @@ abort with `CADB0502 TransactionConflict`. Shard the counter with
 - **NOT NULL.** Declare it on every required column. `CHECK` alone accepts
   `NULL`, because an unknown result passes.
 - **CHECK.** One-row deterministic predicates only. No subquery, aggregate, or
-  volatile function (`now()`, `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`).
-  Name a check at table level: `CONSTRAINT name CHECK (...)`. A named
-  column-level check is not supported. A new check must be boolean, and its
-  functions and types must be valid. Otherwise the DDL fails before any scan.
+  volatile function (`now()`, `gen_id()`, `nextval`). Name a check at table
+  level: `CONSTRAINT name CHECK (...)`. A named column-level check is not
+  supported. A new check must be boolean with valid functions and types, or the
+  DDL fails before any scan. `RENAME COLUMN` updates the checks. `DROP COLUMN`
+  of a checked column fails with `CADB0530`.
 - **UNIQUE.** Use a column-level `UNIQUE`, an inline `UNIQUE KEY name (cols)`,
   or `CREATE UNIQUE INDEX`. Uniqueness applies to key columns only. A `NULL`
   key never conflicts. `INSERT ... ON CONFLICT (a, b)` needs a unique index on
@@ -263,9 +265,8 @@ and add `invoice_no INT64 GENERATED BY DEFAULT AS IDENTITY`.
 - `SERIAL` and `BIGSERIAL` are both `INT64` identity shorthand, not storage types.
 - Sequence values have gaps and are not a perfect insert order. `CYCLE` is not
   supported. `nextval` elsewhere than `INSERT ... VALUES`, a column default, or
-  a top-level `SELECT` without `FROM` fails with `CADB0547`.
-- A sequence on a `SMALLINT` or `INT` column fails the write with `CADB0420`
-  when a value passes the column range.
+  a top-level `SELECT` without `FROM` fails with `CADB0547`. A narrow column
+  (`SMALLINT`, `INT`) fails the write with `CADB0420` past its range.
 
 See [Sequences](https://camusdb.github.io/docs/sequences).
 
@@ -291,60 +292,59 @@ See [Row-level TTL](https://camusdb.github.io/docs/row-level-ttl).
 
 ## Comments
 
-Add a `COMMENT '...'` to each table, column, and inline index. MCP agents read
-them. Maximum 65,535 characters (`CADB0511`). See [Schema comments](https://camusdb.github.io/docs/comment-on).
+Add a `COMMENT '...'` to each table, column, and inline index, and `COMMENT ON
+SEQUENCE | VIEW | MATERIALIZED VIEW` for the others. MCP agents read them. Maximum
+65,535 UTF-16 code units (`CADB0511`). See [Schema comments](https://camusdb.github.io/docs/comment-on).
 
 ## Schema changes
 
+- Schema DDL inside `BEGIN ... COMMIT` commits and rolls back with the
+  transaction (`transactional_ddl_enabled`, on by default). Run `TRUNCATE`,
+  `REWRITE STORAGE`, and `ALTER SEQUENCE ... RESTART` in autocommit (`CADB0538`).
 - `ADD COLUMN c T NOT NULL` needs a `DEFAULT` on a table with rows (`CADB0301`).
-- `DROP COLUMN` of an indexed column is refused. Drop the index first.
-- A trigger that names a column blocks its drop and its rename (`CADB0530`).
+- An index, a view, a `CHECK`, or a foreign key that uses a column blocks its
+  drop. A trigger that names a column blocks its drop and rename (`CADB0530`).
+- A view keeps working after renames. Writes through a view need a one-table
+  body; add `WITH CHECK OPTION` to keep rows inside the view.
 - Add a foreign key while child writers are quiet, or check orphans after.
 - CTAS copies no index, constraint, default, comment, or setting.
 - Read [references/ddl-syntax.md](references/ddl-syntax.md) for other `ALTER TABLE` rules.
 
-## Common mistakes
-
-Habits from other databases that are wrong in CamusDB:
+## Common mistakes from other databases
 
 | Habit | Source | CamusDB rule |
 | --- | --- | --- |
 | Table without a primary key | MySQL, PostgreSQL | Rejected with `CADB0400`. |
 | `id SERIAL PRIMARY KEY` / `AUTO_INCREMENT` key | PostgreSQL, MySQL | Use `OID`/`UUID`. Keep sequences for human numbers. |
-| `STORING (...)` covering index | CockroachDB | Use `INCLUDE (...)`. |
 | Hash-sharded index, bit-reversed sequence | CockroachDB, Spanner | Not available. Use `gen_uuid_v4()` or a spread leading column. |
-| `NUMERIC(10, 2)` | All | Rejected. `NUMERIC` is fixed at precision 38, scale 9. |
+| `NUMERIC(10, 2)` | All | `CADB0533`. `NUMERIC` is fixed at precision 38, scale 9. |
 | UUID in `VARCHAR(36)` | MySQL | Use a native `UUID` column. |
 | `JSON` to keep the input text | PostgreSQL | `JSON` is an alias of `JSONB`. Keys are sorted. Use `STRING` for exact text. |
-| `ON DELETE CASCADE` / `SET NULL` | All | Refused with `CADB0533`. Delete children in the application. |
-| `DEFERRABLE INITIALLY DEFERRED` | PostgreSQL | Refused with `CADB0533`. |
+| `ON DELETE CASCADE` / `SET NULL` / `DEFERRABLE` | All | Refused with `CADB0533`. Delete children in the application. |
+| `UPDATE t SET id = ...` on a key | All | Refused with `CADB0400`. Delete and insert the row. |
 | `"identifier"` in double quotes | PostgreSQL | Double quotes make a string literal. Quote identifiers with backticks. |
 | Bare `DROP INDEX name` | PostgreSQL | Refused with `CADB0400`. Use `DROP INDEX name ON t` or `DROP INDEX t.name`. |
 | `CONSTRAINT u UNIQUE (a, b)` | PostgreSQL | Use `UNIQUE KEY u (a, b)` or `CREATE UNIQUE INDEX`. |
-| Expecting TTL to hide expired rows | Cassandra, Redis | Filter on the expiry column in queries. |
 | `ttl_expire_after = '30 days'` | CockroachDB | Not supported. Use `ttl_expiration_expression` with your own column. |
-| Index on `(created_at)` alone | All | A hotspot under key-range sharding. Lead with a spread column. |
 | One big `DELETE` for cleanup | All | Hits `CADB0506` at 20,000 mutations. Use TTL or batches. |
-| Long `TEXT` column truncated silently | MySQL | CamusDB fails with `CADB0302`. It never truncates. |
+| Long `TEXT` column truncated silently | MySQL | A write fails with `CADB0302`. Cast to `STRING(N)` to cut on purpose. |
 | `INT` for ids, counters, or epoch milliseconds | All | `INT` is range-checked to 32 bits (`CADB0420`). Use `BIGINT` or `INT64`. |
-| `CHAR(N)` padded with spaces; `COLLATE` | PostgreSQL, MySQL | `CHAR(N)` is a maximum and does not pad. No `COLLATE`; use `LOWER`. |
 | `INTERVAL` column | PostgreSQL | Rejected. `INTERVAL` is expression-only. Store `CAST(i AS STRING)`; cast back on read. |
 
 ## References
 
-Read these files when the task needs the detail:
-
-- [references/data-types.md](references/data-types.md): read when you choose a
-  type, write a literal, store an interval, or check a length limit.
-- [references/ddl-syntax.md](references/ddl-syntax.md): read before you write
-  or review any DDL statement.
-- [references/review-checklist.md](references/review-checklist.md): read in
-  review mode. Walk every item.
-- [references/limits-and-errors.md](references/limits-and-errors.md): read when
-  a statement fails, or when you size a transaction or an index.
+- [references/data-types.md](references/data-types.md): read to choose a type or
+  a default, write a literal, store an interval, or check a length limit.
+- [references/ddl-syntax.md](references/ddl-syntax.md): read before you write or
+  review any DDL, view, or transactional migration.
+- [references/review-checklist.md](references/review-checklist.md): read in review mode.
+- [references/limits-and-errors.md](references/limits-and-errors.md): read when a
+  statement fails, or to size a transaction, an index, or a schema.
 
 Public docs, under `https://camusdb.github.io/docs/`: `best-practices`, `data-types`,
 `json`, `sql-schema`, `sql-indexes`, `sql-writes`, `sequences`, `foreign-keys`,
 `check-constraints`, `row-level-ttl`, `storage-layout`, `storage`, `key-range-sharding`,
 `functions-uuid`, `functions-object-id`, `comment-on`, `transaction-limits`, `databases`,
+`views`, `materialized-views`, `sql-transactions#transactional-schema-changes`,
+`settings-reference#schema-limits`, `recover-dropped-objects`, `distributed-schema`,
 `joins-and-subqueries` (reserved `LATERAL`), and `csharp-extensions` (triggers).

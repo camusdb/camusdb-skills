@@ -7,13 +7,13 @@ error code. Each playbook lists checks in order, then fixes.
 
 1. Conflict storm (`CADB0502`)
 2. Transient retry spikes (`CADB0504`)
-3. A transaction seems stuck or holds locks
+3. A transaction seems stuck, holds locks, or blocks DDL
 4. One query is slow right now
 5. Queries were slow earlier
 6. Periodic latency spikes or "Slow dispatch" warnings
 7. Node overload
 8. Writes refused for disk space (`CADB0536`)
-9. Spill failures (`CADB0507`, `CADB0549`)
+9. Spill failures (`CADB0507`, `CADB0549`) and slow hash joins
 10. A node rejects reads and DML after DDL (`CADB0503`)
 11. Errors after a restart or leader change
 12. Nodes behave differently
@@ -27,8 +27,12 @@ error code. Each playbook lists checks in order, then fixes.
 20. A statement fails with `CADB0400` after an upgrade
 21. Syntax error at an invisible character (`CADB0406`)
 22. Detected storage damage (`CADB0837`)
-23. Historical or snapshot read fails with `CADB0847`
+23. Historical read fails (`CADB0847`, `CADB0409`, `CADB0850`)
 24. Recursive query fails with `CADB0560`
+25. Statement stopped by a limit (`CADB0562`, `CADB0561`, `CADB0563`, `CADB0564`)
+26. Schema change in a transaction refused or waiting (`CADB0538`, `CADB0504`)
+27. Write refused in a read-only transaction (`CADB0849`)
+28. A user keeps access after `REVOKE`
 
 ## 1. Conflict storm (`CADB0502`)
 
@@ -45,6 +49,21 @@ Checks:
 7. A commit refused by the coordinator names its refusal class in the message.
 8. `SHOW STATEMENT STATS` (if enabled): the `retries` column names the shapes that
    fail with `CADB0502`, `CADB0504`, or `CADB0505`.
+9. `SHOW CLUSTER TRANSACTIONS`: an idle transaction with `modified_keys > 0`
+   holds row locks. See playbook 3.
+
+How row-lock waits end (wait-die):
+
+- A transaction that is younger than the holder, and already holds a lock or a
+  staged write, fails at once with `CADB0502`. A lock from an earlier
+  `FOR UPDATE` counts.
+- An older transaction, or one that holds nothing yet, waits up to
+  `lock_wait_deadline_ms` (500 ms), then fails with `CADB0502`.
+- Age starts at the first read or write, not at `BEGIN`. At Serializable, an
+  `UPDATE` locks the row for its read first, so it can fail at once when an
+  older transaction read the row.
+- The server retries an autocommit write up to five attempts in total. Each
+  attempt has its own lock-wait budget.
 
 Fixes:
 
@@ -52,7 +71,10 @@ Fixes:
 - Shorten transactions. Move reads that do not feed a write into a
   `SERIALIZABLE READ ONLY` transaction or an `AS OF SYSTEM TIME` read.
 - Express read-modify-write as one `UPDATE ... SET x = x + 1`.
-- Make sure the client replays from `BEGIN` with jittered backoff.
+- Make sure the client replays from `BEGIN` with jittered backoff. The driver
+  helpers make five attempts: 20 ms before the first retry, doubling up to
+  400 ms, with 25% jitter. Older .NET and Python helpers (before
+  `CamusDB.Client` 0.19.10 and `camusdb-py` 0.2.6) start at 40 ms.
 - See the `camusdb-transactions` skill for retry code.
 
 ## 2. Transient retry spikes (`CADB0504`)
@@ -64,9 +86,11 @@ Fixes:
 | `SHOW ENGINE STATS LIKE 'kahuna.tx_admission%'` shows `queued` or `rejected_queue_full` rising | Admission gate saturation. `kahuna.max_concurrent_sessions` is too low, or no reserve. |
 | `raft.elections_started_total` rising between two readings | Leadership churn. |
 | `SHOW ENGINE STATS LIKE 'kahuna.range%'` shows splits or moves | Key-range sharding moved a range during the write. |
-| Lock waits over `lock_wait_deadline_ms` (default `500`) | Contention, as in playbook 1. |
+| A batched write waited for another Serializable transaction's range lock past `lock_wait_deadline_ms` (default `500`) | Contention, as in playbook 1. Row-lock waits give `CADB0502` instead. |
 | The message names the budget that ran out and the key counts | `replication_wait_deadline_ms` (default `5000`) means a key still replicating or settling, not a held lock. |
 | A read fails after about 5 s (scan page) or 16 s (point read) | The read waited for a commit in progress. |
+| A schema statement fails after 30 s | It waited for the database's DDL lock. See playbook 26. |
+| Sequence DDL fails on one node only | Sequence DDL must go to the database's schema leader. |
 
 Fixes:
 
@@ -77,33 +101,48 @@ Fixes:
   makes refusals slower.
 - Investigate the cause of elections (CPU, network, disk).
 
-## 3. A transaction seems stuck or holds locks
+## 3. A transaction seems stuck, holds locks, or blocks DDL
+
+Writes fail with a conflict, or a schema change waits, and `SHOW QUERIES` shows
+no statement that explains it. An idle transaction often holds the locks.
 
 Checks:
 
-1. `SHOW QUERIES`. An active statement shows `elapsed_ms` and `phase`.
-2. An idle explicit transaction does not appear in `SHOW QUERIES`. Find its
-   connection in `SHOW CONNECTIONS`: `active_queries = 0` and a large `idle_ms`.
+1. `SHOW CLUSTER TRANSACTIONS`. Look for a row of that database with
+   `state = 'idle'` and a large `idle_ms`. A blocker has `modified_keys > 0`,
+   or `holds_ddl_lock = true` for a waiting schema change. `last_sql`,
+   `user_name`, and `client_address` show what it did and whose it is.
+2. `SHOW QUERIES` for an active statement: `elapsed_ms`, `phase`, and
+   `transaction_id`.
 3. `SHOW VARIABLES LIKE 'transaction_%'` for the idle timeout and reaper
    interval.
 
+Fixes:
+
+- End the blocker: `KILL TRANSACTION '<transaction_id>'`, from any node or from
+  the dashboard **Activity** view. It rolls back and releases the locks. Then
+  retry the blocked work, and tell the owner of the client.
+- `CADB0568` means the rollback hasn't ended yet: send the same kill again.
+  `CADB0567` means the owner node didn't answer: send it again. `CADB0501`
+  means the transaction's own commit or rollback won. `CADB0569` means the
+  rollback failed: the locks free when the transaction's session expires.
+- Fix the client so it always commits or rolls back, including on errors.
+- Never wait for user input inside a transaction.
+- Lower `transaction_idle_timeout_ms` if abandoned transactions are common.
+
 Facts:
 
-- CamusDB rolls back an idle explicit transaction after
+- Without a kill, CamusDB rolls back an idle explicit transaction after
   `transaction_idle_timeout_ms` (default `300000`, 5 minutes). The reaper runs
-  every `transaction_reaper_interval_ms` (default `30000`).
+  every `transaction_reaper_interval_ms` (default `30000`). The idle clock
+  resets when each statement finishes, including the rows streamed to the
+  client. A running statement can run past the idle limit.
 - A serializable read-write transaction aborts after
   `max_serializable_transaction_lifetime_ms` (default 1 hour).
 - A `BatchExecute` stream transaction rolls back when the stream ends.
 - After a rollback by the reaper, the next statement gets `CADB0400` "Unknown
-  transaction".
-- There is no `KILL CONNECTION`. `CANCEL QUERY` stops reads only.
-
-Fixes:
-
-- Fix the client so it always commits or rolls back, including on errors.
-- Never wait for user input inside a transaction.
-- Lower `transaction_idle_timeout_ms` if abandoned transactions are common.
+  transaction". After a kill, it gets `CADB0565`.
+- `CANCEL QUERY` stops a read only. There is no `KILL CONNECTION`.
 
 ## 4. One query is slow right now
 
@@ -119,7 +158,12 @@ Checks:
 Fixes:
 
 - `CANCEL QUERY '<query_id>'` for a read. The client gets `CADB0554`. Inside an
-  explicit transaction, the cancel aborts the transaction.
+  explicit transaction, the client must roll back. A write can't be cancelled:
+  `KILL TRANSACTION` stops an explicit transaction's write before its next
+  write.
+- A statement that calls an inline C# function for each row ignores
+  `CANCEL QUERY` during each call. Set `statement_timeout_ms` to bound such
+  statements.
 - Tune the plan. Use the `camusdb-query-performance` skill.
 - Fix a slow consumer, or use a buffered endpoint.
 
@@ -181,7 +225,9 @@ Signals:
 - `kahuna.kv.write.entries / kahuna.kv.write.batches` low: little write
   coalescing.
 - `camus_request_in_flight` high in Prometheus.
-- Dashboard Load panel: in-flight requests and open transactions.
+- Dashboard Overview: node health and load.
+- `SHOW PARTITIONS` on the leader: high `wal_queue_depth` or `commit_wait_ms`,
+  a large `max_follower_lag`, or `stalled_followers` above zero.
 
 Fixes:
 
@@ -196,27 +242,53 @@ Fixes:
 
 - Writes fail before mutation when free space on the data volume is below
   `min_free_disk_bytes` (default `67108864`, 64 MiB). HTTP 507.
-- Reads, DDL, and internal work keep working, so you can recover space.
+- Every DML statement fails, `DELETE` included. `CREATE TABLE ... AS SELECT`
+  fails too, because it writes rows.
+- Reads, DDL, and internal work keep working, so you can recover space. For
+  example, `DROP TABLE` and `TRUNCATE TABLE` work.
+- Check the node with `GET /v1/admin/stats`: `belowWatermark`,
+  `availableBytes`, and `minFreeDiskBytes` of the `data` volume. Only the data
+  volume is checked; watch a separate `wal` volume yourself.
 - Fix: free disk on that node, or lower the threshold. Then retry.
 - Spill files share the volume. Check for large spilling queries too.
 
-## 9. Spill failures (`CADB0507`, `CADB0549`)
+## 9. Spill failures (`CADB0507`, `CADB0549`) and slow hash joins
+
+Spill to disk is on by default (`spill_enabled: true`). An operator past
+`spill_threshold_rows` (500,000) or `spill_threshold_bytes` (256 MiB) writes
+temporary files under `data_dir`.
 
 | Code | Cause | Fix |
 | --- | --- | --- |
-| `CADB0507` | Cannot create the spill directory or open a spill file | Free disk, fix permissions under `data_dir`, or run on another node |
+| `CADB0507` | Cannot create the spill directory or open a spill file, or a spill record is over `spill_max_frame_bytes` (a corrupt file) | Free disk, fix permissions under `data_dir`, or run on another node |
 | `CADB0549` | Live spill files would exceed `spill_max_total_bytes` (default `8589934592`) | Let other spilling queries finish, raise the limit, or reduce the spill with a `LIMIT` or an index |
 | `CADB0536` during spill | Spill would cross `min_free_disk_bytes` | Free disk |
 
 The failed statement keeps no partial write. A spilling `UPDATE` or `DELETE`
 changes no row.
 
+With `spill_enabled: false`, a hash join whose build passes
+`hash_join_max_build_rows` (1,000,000) or `hash_join_max_build_bytes` (1 GiB)
+runs as a nested loop. The plan still shows a hash join. Check:
+
+- `SHOW ENGINE STATS LIKE 'join.%'`: a growing `join.nested_loop_fallbacks`.
+- `EXPLAIN (ANALYZE)`: `ran=nested-loop-fallback`.
+- A rate-limited warning in the server log, with the database and build size.
+
+Fix: turn spill on, or review the build limits.
+
 ## 10. A node rejects reads and DML after DDL (`CADB0503`)
 
-- The node fell more than one schema version behind the committed schema head.
-- It rejects reads and DML for that database until it catches up.
+- The node fell more than one schema version behind the committed schema head,
+  or it can't renew its schema lease for that database.
+- It rejects reads and writes for that database until it catches up.
 - Fix: retry later, or send the work to another node. This is temporary, not a
   stale-read mode.
+- A write transaction whose schema lease is no longer valid at commit gets
+  `CADB0502` instead. Replay it from `BEGIN`.
+- The schema leader can skip an unreachable node after its lease expires. With
+  the default `schema_ack_live_node_lease_ms` (`30000`), this can add up to 15
+  seconds to a schema change. `-1` turns lease-based skipping off.
 - In a cluster, a node can miss a schema delta. CamusDB reloads the schema
   before it returns `CADB0011 TableDoesntExist`, so that error reflects the
   durable schema, not a stale cache.
@@ -237,15 +309,29 @@ changes no row.
 - A partition that cannot reach a majority of its members stops all commits.
   It does not accept a change that could conflict with another copy. Restore
   enough healthy members, then retry.
+- A cluster node that stops normally (`Ctrl+C`, `SIGTERM`) hands its partition
+  leadership to other nodes first, within 8 seconds, so a rolling restart has
+  short pauses. The log shows `Handed off leadership of ...`. `kill -9` skips
+  the hand-off, so the partitions elect new leaders.
+- The last node you stop can't reach a majority. It can wait for minutes after
+  `Graceful shutdown started`. Use `kill -9` if it doesn't stop.
+- `SHOW PARTITIONS` on each node shows the leader each node sees, the term,
+  and the commit index.
 
 ## 12. Nodes behave differently
 
 - Run `SHOW VARIABLES` on each node. Compare line by line; the output is sorted.
 - Check `source`: `cluster`, `cli`, `env`, `config`, `default`.
-- Check `mutability = restart` settings changed without a restart.
-- `SHOW CLUSTER SETTINGS` (dashboard Overlay panel) lists runtime overrides.
+- A `config.yml` edit applies only after a restart. `SHOW VARIABLES` shows the
+  value the node runs with, not the file. `SET CLUSTER SETTING` refuses a
+  `restart` setting with `CADB0400`.
+- Some defaults differ by mode, such as `initial_partitions` (`1` standalone,
+  `3` in a cluster).
+- `SHOW CLUSTER SETTINGS` (dashboard **Settings** view) lists runtime overrides.
 - A settings change that breaks an invariant fails with `CADB0600` and applies
   nothing.
+- `SHOW PARTITIONS` on each node: nodes that name different leaders for one
+  partition point to an election or a placement change in progress.
 
 ## 13. Wrong results with no error
 
@@ -265,17 +351,28 @@ changes no row.
 - An unaliased expression column is named by its zero-based position in the
   select list, not by the function name. Alias computed columns.
 - `LIKE` in `SHOW` statements is case-sensitive. `LIKE 'TTL_%'` matches nothing.
+- `CAST(x AS STRING(N))` returns the first `N` code points, and
+  `BYTES(N)` the first `N` bytes. A view or `CHECK` saved by a build that
+  dropped the length still ignores it. Recreate it to apply the length.
+- An autocommit write that returned `CADB0509` can have applied. Check before
+  you send it again, or it can apply twice.
 
 ## 14. Statement refused with `CADB0824` after an earlier error
 
 Any failed statement in an explicit transaction aborts it. CamusDB has no
 savepoints. Each later statement, reads included, gets `CADB0824`. `COMMIT` rolls
-back and reports `CADB0824`. Nothing is stored. A cancelled statement and a
-statement refused in a transaction block (`CADB0538`) abort it too.
+back and reports `CADB0824`. Nothing is stored. A refused statement
+(`CADB0538`, `CADB0849`) and a timed-out statement (`CADB0562`) abort it too.
+In the SQL of a trigger or procedure, a failed statement makes the transaction
+rollback-only the same way.
 
 Over HTTP and gRPC, the server rolls back as soon as the statement fails. The next
 statement or `COMMIT` then gets `CADB0400` "Unknown transaction". A `ROLLBACK` still
-succeeds.
+succeeds. A killed transaction gets `CADB0565` instead.
+
+Exception: in the current release, a statement that fails to parse
+(`CADB0406`) doesn't abort the transaction. The earlier and later writes can
+still commit. Roll back after any error anyway.
 
 Checks:
 
@@ -359,14 +456,17 @@ The code has two causes. Read the message:
 
 - A `BEGIN` passed `max_open_explicit_transactions` (default `10000`, per node).
   Autocommit is never refused.
-- A `SHOW CLUSTER QUERIES` or `SHOW CLUSTER CONNECTIONS` passed
-  `cluster_activity_max_concurrent_fan_outs` (default `8`).
+- A `SHOW CLUSTER` form (`QUERIES`, `CONNECTIONS`, or `TRANSACTIONS`) passed
+  `cluster_activity_max_concurrent_fan_outs` (default `8`). Frequent dashboard
+  or script polling of the cluster forms can cause it.
 
 Nothing ran, so retry after a back-off.
 
 Checks:
 
-1. `SHOW CONNECTIONS`: look for `active_queries = 0` with a large `idle_ms`.
+1. `SHOW TRANSACTIONS`: many rows with `state = 'idle'` and a large `idle_ms`
+   point to leaked transactions. `user_name` and `client_address` name the
+   client. `KILL TRANSACTION` ends one.
 2. Check the client: every code path must commit or roll back.
 3. `SHOW VARIABLES LIKE 'transaction_%'`: a shorter idle timeout reclaims leaks.
 
@@ -378,29 +478,11 @@ refuses to start and exits with code 1. The message names both modes.
 
 Fixes:
 
-- Remove the setting, so the node follows the record. `SHOW VARIABLES` then reports
-  `source = cluster`.
+- Remove the setting, so the node follows the record. `SHOW VARIABLES` then
+  shows `true` with `source = cluster` for key-range routing, or `false` with
+  `source = default` for hash routing.
 - Or set it to the recorded mode.
 - To move data to the other mode, dump it and reimport it into a new cluster.
-
-Docs:
-
-- https://camusdb.github.io/docs/query-activity
-- https://camusdb.github.io/docs/slow-query-log
-- https://camusdb.github.io/docs/statement-stats
-- https://camusdb.github.io/docs/engine-stats
-- https://camusdb.github.io/docs/performance-diagnostics
-- https://camusdb.github.io/docs/sql-transactions#failed-statements
-- https://camusdb.github.io/docs/settings-reference
-- https://camusdb.github.io/docs/logical-dump-and-reimport
-- https://camusdb.github.io/docs/transaction-priority
-- https://camusdb.github.io/docs/spill-to-disk
-- https://camusdb.github.io/docs/distributed-schema
-- https://camusdb.github.io/docs/wal-recovery
-- https://camusdb.github.io/docs/connection-model
-- https://camusdb.github.io/docs/cluster
-- https://camusdb.github.io/docs/time-travel-reads
-- https://camusdb.github.io/docs/sql-queries#recursive-ctes
 
 ## 20. A statement fails with `CADB0400` after an upgrade
 
@@ -416,9 +498,12 @@ branch. Read the message, then match it:
 | An ambiguous `ORDER BY` name | Two different output columns named `total` | Give unique aliases, or `ORDER BY 2`. |
 | A bare input column in a global aggregate's `ORDER BY` | `SELECT COUNT(*) FROM t ORDER BY id` | Order by an output alias or position, or remove it. |
 | Half of a surrogate pair in a string parameter | An emoji cut in half by the client | Fix the text at the application boundary. The message names the parameter and position. |
-| Malformed JSON body on a SQL endpoint | An escaped lone surrogate | Fix the client encoder. The message gives the JSON path and byte position. |
+| Malformed JSON body on any REST endpoint, not only the SQL endpoints | `{`, or an escaped lone surrogate | Fix the client encoder. The message gives the JSON path and byte position. `/v1/cluster/` endpoints put it in `reason`. |
 | A bad `LIKE` escape | `ESCAPE 'ab'`, or a pattern that ends with its escape character | Use a one-character `ESCAPE`. Escape or remove the trailing character. |
 | A wrong argument count | `substring(s)` | Fix the call. An unknown function gives `CADB0407`. |
+| An array column, or one column twice, in an index key | `CREATE INDEX ON t (tags)`, `(year, YEAR)` | Put the column in `INCLUDE`. Key names ignore letter case. |
+| A date or datetime field out of range | `DATE '2026-02-30'` | The message names the field. Fix the value. |
+| Incompatible `ARRAY[...]` elements | `ARRAY[1, true]` | Cast to one type. `ARRAY[1, 2.5]` now works as `FLOAT64`. |
 
 These are not retryable. A gRPC client can replace a surrogate half with U+FFFD
 before it sends, and the server cannot detect that change. Validate text before
@@ -451,6 +536,8 @@ Fixes:
 - Split a script into one request per statement. A client that runs scripts
   sends each statement as its own request.
 - Replace a comparison chain `a = b = c` with `a = b AND b = c`.
+- Replace an expression in an `IN` list, such as `IN (x + 1, 2)`, with a
+  subquery or separate comparisons. Columns and constants are allowed.
 
 ## 22. Detected storage damage (`CADB0837`)
 
@@ -462,6 +549,8 @@ Checks:
 1. `GET /v1/cluster/health` on each node. A storage fault makes `ready` false
    and returns HTTP 503. Read `storageFault` and `partitionStorageFaults` in the
    body. With authentication on, only a superuser sees these details.
+   `commitStalled` with `stalledPartitions` marks a replica that can't catch
+   up through backfill or a snapshot.
 2. Check the log for a Critical message about lost acknowledged log entries. By
    default (`kahuna.raft_lost_acknowledged_entries_policy: quarantine`) such a
    replica does not vote or campaign until its leader repairs it.
@@ -474,7 +563,23 @@ Fixes:
 - The endpoint does not scan for damage or repair it. SQLite has no page
   checksums, so detection there is weaker.
 
-## 23. Historical or snapshot read fails with `CADB0847`
+## 23. Historical read fails (`CADB0847`, `CADB0409`, `CADB0850`)
+
+Match the code first:
+
+| Code | Cause | Fix |
+| --- | --- | --- |
+| `CADB0409` | A bad value: malformed, positive offset (`'+10s'`), future, or at or before the epoch. Or the clause is misplaced: in an explicit transaction, in a subquery or CTE body, on a set-operation operand, or in a subquery of a write. | Use a past time in autocommit. Write the clause once, on the outer query or on the outer source of `INSERT ... SELECT` or CTAS. Wrap a `UNION` in a derived table. |
+| `CADB0850` | On a branch, the snapshot is older than the fork. | Query the source database from `SHOW ANCESTORS FROM <branch>`. |
+| `CADB0537` | A `TRUNCATE` came after that time. | Recover the old rows with `RELINK`. |
+| `CADB0847` | Retention removed the history. | See below. |
+
+```sql
+-- Read a set operation at a past time: the clause goes on the outer query
+SELECT * FROM (
+  SELECT id FROM orders UNION SELECT order_id FROM refunds
+) AS ids AS OF SYSTEM TIME '-10m';
+```
 
 `CADB0847 SnapshotTooOld` (HTTP 409) means retention removed history that a
 snapshot read needs. CamusDB fails rather than return missing rows or older
@@ -530,3 +635,145 @@ Fixes:
   are runtime cluster settings. `0` disables a limit.
 - A deep chain of CTEs that reuse each other can fail with `CADB0413` instead.
   See the `CADB0413` row in `error-codes.md`.
+
+## 25. Statement stopped by a limit (`CADB0562`, `CADB0561`, `CADB0563`, `CADB0564`)
+
+Each limit is a runtime cluster setting. A retry of the same statement hits
+the same limit, unless load made it slow.
+
+| Code | Limit | Default |
+| --- | --- | --- |
+| `CADB0562` | `statement_timeout_ms`: run time of one statement | `0` (off) |
+| `CADB0561` | `max_table_function_rows`: rows from one read of a function in `FROM` | `5000000` |
+| `CADB0564` | `max_tables_per_statement`: tables read, with subqueries and view bodies | `64` |
+| `CADB0563` | View limits, such as `max_view_expanded_relations` (`10000`) and `max_view_expanded_nodes` (`2000000`) | Named in the message |
+
+For `CADB0562`:
+
+- The timeout covers reads and writes, also the load of
+  `CREATE TABLE ... AS SELECT`. A commit and schema DDL, such as an index
+  backfill, can run past it.
+- An autocommit statement rolls back. Each automatic retry of a Serializable
+  autocommit statement gets a new deadline.
+- In an explicit transaction, the transaction becomes rollback-only. Roll back
+  before you retry.
+- Check `SHOW VARIABLES LIKE 'statement\_timeout%'`, then speed the statement
+  up with `EXPLAIN`, or raise the limit.
+
+```sql
+SET CLUSTER SETTING statement_timeout_ms = 30000;
+```
+
+For the others:
+
+- `CADB0561`: narrow the function's arguments. A `LIMIT` stops the read early
+  only when no sort or aggregate needs all the rows.
+- `CADB0564` and `CADB0563`: split the statement, flatten the view graph, or
+  store an intermediate result. With the defaults, `CADB0564` usually stops a
+  deep view chain first.
+- `0` or less turns a limit off. Raise one only after you check the statement.
+
+## 26. Schema change in a transaction refused or waiting (`CADB0538`, `CADB0504`)
+
+Transactional DDL is on by default (`transactional_ddl_enabled: true`). A
+schema statement in an explicit transaction commits and rolls back with it.
+`ROLLBACK` discards the schema change too.
+
+Checks:
+
+1. Read the `CADB0538` message. These statements need autocommit: `TRUNCATE`,
+   `ALTER TABLE ... REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`,
+   `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and
+   `CREATE TABLE ... RELINK`. So does a drop of a materialized view that an
+   interrupted refresh left storage for.
+2. Other `CADB0538` causes: a schema change in a second database in the same
+   transaction, or an index build or column fill on a committed table after
+   the transaction changed its schema, wrote its rows, or took row locks
+   (`SELECT ... FOR UPDATE`, Serializable locking reads).
+3. A schema change that fails with `CADB0504` after 30 seconds waited for the
+   database's DDL lock. The first schema change of a transaction holds it until
+   the transaction ends. Autocommit DDL shares it. Run
+   `SHOW CLUSTER TRANSACTIONS` and look for `holds_ddl_lock = true`.
+4. `COMMIT` fails with `CADB0502` when another schema change committed while
+   the transaction was open. A write planned on the old schema can get
+   `CADB0502` too.
+
+Fixes:
+
+- Roll back. Run the refused statement in autocommit.
+- On a committed table, put the index build or column fill first in the
+  transaction, before writes and locking reads.
+- Kill an idle holder of the DDL lock with `KILL TRANSACTION`. Waiters get the
+  lock in arrival order across the cluster. Writes never wait for it.
+- Replay a `CADB0502` or `CADB0504` from `BEGIN`.
+- If `COMMIT` returns `CADB0509`, send `COMMIT` again on the same transaction.
+  The row writes can already be committed.
+- To restore the old rule, where each schema statement commits at once, set
+  `transactional_ddl_enabled = false`. Server statements such as
+  `CREATE DATABASE` and `GRANT` always commit separately.
+
+## 27. Write refused in a read-only transaction (`CADB0849`)
+
+A read-only transaction refuses `INSERT`, `UPSERT`, `UPDATE`, `DELETE` (joined
+forms too), `CREATE TABLE ... AS`, schema statements, `COMMENT ON`,
+`REFRESH MATERIALIZED VIEW`, `nextval()`, and `setval()`. Nothing changes, and
+the transaction aborts. `SELECT ... FOR UPDATE` returns `CADB0400` there.
+
+Checks:
+
+1. Find how the transaction became read-only: `SET TRANSACTION ISOLATION LEVEL
+   SERIALIZABLE READ ONLY`, `"transactionMode": "ReadOnly"` over HTTP, or
+   `TRANSACTION_MODE_READ_ONLY` over gRPC.
+2. A `SET TRANSACTION` that names neither `READ ONLY` nor `READ WRITE` keeps
+   the current mode. It doesn't make the transaction writable.
+3. `SET TRANSACTION ... READ WRITE` after the snapshot is fixed returns
+   `CADB0400`.
+
+Fixes:
+
+- Roll back. Start a read-write transaction for the writes.
+- An autocommit `SELECT nextval(...)` with no mode works. With
+  `"transactionMode": "ReadOnly"`, it returns `CADB0849`.
+
+## 28. A user keeps access after `REVOKE`
+
+`REVOKE` removes a privilege at its own scope only: global `*.*`, database
+`app.*`, or table `app.orders`. A grant at another scope stays. A `REVOKE` that
+removes less than it names succeeds with a warning:
+
+```text
+REVOKE removed nothing: reader has no SELECT grant on app.orders. The grant on app.* still gives SELECT.
+```
+
+Fixes:
+
+- Read the warnings of the `REVOKE` result. They name the broader grants.
+- Run `SHOW GRANTS FOR <user>`, then revoke at the scope that holds the grant.
+
+## Docs
+
+- https://camusdb.github.io/docs/query-activity
+- https://camusdb.github.io/docs/slow-query-log
+- https://camusdb.github.io/docs/statement-stats
+- https://camusdb.github.io/docs/engine-stats
+- https://camusdb.github.io/docs/performance-diagnostics
+- https://camusdb.github.io/docs/sql-transactions#failed-statements
+- https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes
+- https://camusdb.github.io/docs/sql-transactions#read-only-transactions
+- https://camusdb.github.io/docs/serializable-transactions#row-lock-waits
+- https://camusdb.github.io/docs/serializable-retries
+- https://camusdb.github.io/docs/settings-reference#statement-timeout
+- https://camusdb.github.io/docs/logical-dump-and-reimport
+- https://camusdb.github.io/docs/transaction-priority
+- https://camusdb.github.io/docs/transaction-limits
+- https://camusdb.github.io/docs/spill-to-disk
+- https://camusdb.github.io/docs/distributed-schema
+- https://camusdb.github.io/docs/wal-recovery
+- https://camusdb.github.io/docs/connection-model
+- https://camusdb.github.io/docs/cluster
+- https://camusdb.github.io/docs/node-stats
+- https://camusdb.github.io/docs/time-travel-reads
+- https://camusdb.github.io/docs/sql-queries#recursive-ctes
+- https://camusdb.github.io/docs/functions-set-returning#row-limit
+- https://camusdb.github.io/docs/views#size-limits
+- https://camusdb.github.io/docs/sql-authentication

@@ -13,9 +13,11 @@ the index or rewrite that gets the plan you want.
 | `plan_cache_enabled` | `false` | Reuses planning decisions across literal values |
 | `plan_cache_max_entries` | `512` | Plan cache capacity |
 | `max_query_parallelism` | `1` | Decode workers per full scan, per node |
-| `spill_enabled` | `false` | Lets blocking operators spill to disk |
+| `spill_enabled` | `true` | Lets blocking operators spill to disk. Off in the browser playground |
 | `spill_threshold_rows` | `500000` | Rows one operator holds before spilling |
 | `spill_threshold_bytes` | `268435456` | Estimated bytes one operator holds before spilling. `<= 0` removes the cap |
+| `hash_join_max_build_rows` | `1000000` | With spill off: largest hash build before a nested-loop fallback |
+| `hash_join_max_build_bytes` | `1073741824` | With spill off: same, by estimated bytes. `<= 0` removes it |
 | `stats_top_values` | `100` | Most common values `ANALYZE` keeps per column. `0` keeps no list |
 | `stats_plan_time_lookup_max_rows` | `2000` | Largest dimension table the join planner reads at plan time. `0` turns it off |
 
@@ -79,7 +81,7 @@ range-versus-full-scan veto applies at the 40 % breakeven.
   hint. The hint becomes an end-to-end scan only when no automatic scan is chosen.
 - This happens with no comparison on the leading column, or a unique index that would
   omit rows with a `NULL` key.
-- A name that is not a readable index of the table is an error.
+- A name that is not an index of the table fails with `CADB0405 UnknownKey`.
 - The hint is part of the plan-cache shape.
 
 ### Predicate handling
@@ -130,6 +132,25 @@ ALTER TABLE orders ADD INDEX orders_customer_idx (customer_id) INCLUDE (status, 
 --   KEY orders_customer_idx (customer_id) INCLUDE (status, total)
 ```
 
+### Expression indexes
+
+```sql
+CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)));
+SELECT id FROM users WHERE lower(email) = 'alice@example.com';
+```
+
+- An ordered index key can mix expressions and columns. Wrap each expression in
+  parentheses. A bare function call also works: `ON users (lower(email))`.
+- The planner matches the expression in `WHERE` comparisons and in `ORDER BY`.
+  Write the same expression in the query as in the index. For a sized cast, use
+  the same target length.
+- `EXPLAIN` shows `expressions=[...]` in the scan detail.
+- Expression keys have no statistics. Join lookups and streaming `GROUP BY` or
+  `DISTINCT` use column keys only.
+- The expression must read the indexed row and call immutable built-ins only. A
+  clock function or a subquery fails with `CADB0423 InvalidIndexExpression`.
+  Primary keys, GIN keys and `INCLUDE` lists take column names only.
+
 ### GIN indexes
 
 ```sql
@@ -156,7 +177,8 @@ CREATE INDEX events_payload_gin ON events USING GIN (payload);
 - Put equality columns first, then one range or order column.
 - Put the most selective equality column first when queries follow that shape.
 - The `ORDER BY` columns and directions must match an index prefix, left to
-  right. `(kind ASC, year DESC)` serves `ORDER BY kind ASC, year DESC`.
+  right. `(kind ASC, year DESC)` serves `ORDER BY kind ASC, year DESC`. A column
+  that an equality filter fixes can be skipped.
 - Under key-range sharding, do not lead an index with a time column. Every
   insert then hits the last range.
 
@@ -167,7 +189,7 @@ CREATE INDEX events_payload_gin ON events USING GIN (payload);
   `DESC`.
 - `DESC` index columns are allowed for `OID`, `UUID`, `INT64`, `FLOAT64`,
   `FLOAT32`, `BOOL`, `DATE` and `DATETIME`. `STRING` and `BYTES` `DESC` columns
-  are rejected with `InvalidInput`.
+  fail with `CADB0400`.
 
 ### Bounded sort (`topk`)
 
@@ -180,9 +202,8 @@ qualifying input row. The full `sort` stays when:
 - An operator between sort and limit changes the row count, such as an
   aggregate.
 
-A `topk` normally stays in memory. With spill on, it moves to a disk selection only
-when the kept rows pass `spill_threshold_bytes`. That selection writes at most about
-`k` rows to disk.
+A `topk` normally stays in memory. With spill on, it changes to an external sort
+when the kept rows pass `spill_threshold_bytes`.
 
 A grouped query ordered by one aggregate alias with a `LIMIT` can carry `top_k` on
 its `aggregate` node: `COUNT` or `MAX` descending, or `MIN` ascending on a
@@ -281,8 +302,13 @@ Index nested loop execution:
 
 - Hash join build side: smaller estimate for inner joins; always the right
   table for left outer joins.
-- Hash build above `HashJoinMaxBuildRows` (default 1,000,000): Grace hash join
-  with spill on; nested-loop fallback with spill off.
+- With spill on (the default), a large hash build runs as a Grace hash join over
+  spill files (`ran=grace-hash`).
+- With spill off, a build past `hash_join_max_build_rows` (1,000,000) or
+  `hash_join_max_build_bytes` (1 GiB estimated) runs as a nested loop
+  (`ran=nested-loop-fallback`). `SHOW ENGINE STATS` counts it in
+  `join.nested_loop_fallbacks`. A nested loop past the same limits rereads its
+  right side for each left row.
 - Merge join buffers only the current run of equal keys.
 
 ### Join order
@@ -370,7 +396,6 @@ Position rules:
   They do not see changes made earlier by the same statement.
 - The semi-join and anti-join rewrites apply to eligible uncorrelated forms
   only. A correlated `IN` runs against each outer row.
-- An outer name inside a table-function argument is not supported.
 - In a join, correlation is evaluated where all referenced outer aliases are
   available.
 - A semi-join evaluates its inner `WHERE` per probe, in the subquery's own name scope.
@@ -434,11 +459,15 @@ A CTE names a query for one statement. How it runs decides its cost:
 - The kept rows can spill to disk. They are released when the statement ends.
 - A `WITH` inside parentheses is always inlined, even with `MATERIALIZED`.
 - Readers of a computed-once CTE see the same `random()` values.
-- Index hints on a CTE reference are not supported.
-- One `WITH` clause can copy at most 250,000 parse nodes when it expands its
-  references. A chain where each CTE reads the previous one twice reaches it in
-  about twenty steps. It fails with `CADB0413`. Shorten the chain or store an
-  intermediate result.
+- An index hint on a CTE reference, such as `x@{FORCE_INDEX=...}`, fails with
+  `CADB0400`.
+- `EXPLAIN` shows the inner plan of each inlined CTE under its
+  `derived-table-scan` row. A computed-once CTE shows its plan once, under the
+  first reader.
+- The `WITH` queries of one statement can copy at most 250,000 parse nodes when
+  they expand references. A chain of small CTEs where each reads the previous one
+  twice reaches it after about 13 steps. It fails with `CADB0413`. Shorten the
+  chain or store an intermediate result.
 
 The keyword goes after `AS`:
 
@@ -488,6 +517,9 @@ CROSS JOIN LATERAL (
   sources. `EXPLAIN` marks the join `lateral`.
 - The body runs per left row. Repeated left values can share a small result within
   the statement. A volatile body runs again for each left row.
+- Under `EXPLAIN (ANALYZE)`, the join shows `lateral-runs=` (body runs),
+  `lateral-kept-reads=` (left rows served by an earlier run) and `lateral-ms=`
+  (time in the body). Compare `lateral-runs` with the left row count.
 - A table-function argument that reads a left column also runs per left row, with
   or without the `LATERAL` keyword: `FROM t, jsonb_each(t.payload)`. An argument
   without column references runs once.
@@ -507,12 +539,16 @@ A `VALUES` list gives a small inline relation:
 | Row count, index entry counts, min/max of indexed columns | Every write (advisory, always approximately current) |
 | Histograms, distinct counts per column and per composite key prefix, most common values, `NULL` share | `ANALYZE` (manual or automatic) |
 
-- `ANALYZE` collects the leading column of every index, then other columns up to
-  `stats_analyze_max_columns`. A filter on an unindexed column can therefore get a
-  real estimate.
+- `ANALYZE` collects the leading column of every index, then other columns, up to
+  `stats_analyze_max_columns` (32) in total. `0` keeps only the leading index
+  columns. A filter on an unindexed column can therefore get a real estimate.
+  `BYTES`, `JSONB` and `ARRAY` columns and expression index keys get no column
+  statistics.
 - Equality estimate on a heavy value: that value's share from the most common values.
 - Equality estimate on any other value: `(1 − heavy shares) / (NDV − heavy count)`, at
   least one row. With no heavy value this is `1 / distinct_count`.
+- The same rule prices filters and index scans. After `ANALYZE`, a common value and
+  a rare value can get different estimates on one index.
 - Range estimate: from the histogram. An inclusive bound on a heavy value carries its
   whole mass.
 - `col LIKE 'abc%'`: the histogram range of the prefix.
@@ -520,13 +556,15 @@ A `VALUES` list gives a small inline relation:
   The fallback applies without a histogram. `NOT LIKE` is `1 −` that share.
 - `a = ? AND b = ?` over a composite index uses the measured `key` row for
   `a,b`, not a product of two selectivities.
-- Manual `ANALYZE TABLE` counts exactly and runs in the caller's transaction.
-  Inside an explicit read-write transaction, it can make that transaction
-  abort.
-- Automatic analyze samples (10,000-row reservoir, HyperLogLog for NDV), scans
-  at most 50,000 rows/s, runs one table at a time, and backs off when
-  foreground work in flight exceeds `auto_analyze_load_pause_threshold`
-  (default 16).
+- Manual `ANALYZE TABLE` reads the first `stats_analyze_sample_rows` (100,000)
+  rows in storage order and counts exactly within them. `0` reads all rows. It
+  reads its own snapshot and cannot make your transaction abort. In a transaction
+  with uncommitted writes, it fails with `CADB0522` and the transaction rolls
+  back.
+- Automatic analyze reads all rows at up to 50,000 rows/s, builds histograms from
+  a 10,000-value sample per column, and estimates NDV with HyperLogLog (about
+  2.3 % error). It runs one table at a time and pauses when foreground work in
+  flight exceeds `auto_analyze_load_pause_threshold` (default 16).
 - Stale rule: `mutations_since_analyze >= 0.20 × row_count + 500`.
 - Opt one table out:
 
@@ -555,6 +593,8 @@ ALTER TABLE application_logs SET (sql_stats_automatic_collection_enabled = false
 - Risk: a decision made for one literal can still be slow for another when the
   estimate does not move. Disable the cache to compare against a fresh plan.
 - Distributed (fragment) plans never come from the plan cache.
+- `EXPLAIN` never reads the plan cache, so it shows a fresh plan. When repeated
+  runs behave differently from that plan, turn the cache off to compare.
 
 ## Known planner limits
 
@@ -575,7 +615,7 @@ ALTER TABLE application_logs SET (sql_stats_automatic_collection_enabled = false
 
 Sources: https://camusdb.github.io/docs/query-planning,
 https://camusdb.github.io/docs/query-planner-internals,
-https://camusdb.github.io/docs/sql-indexes,
+https://camusdb.github.io/docs/sql-indexes (expression indexes),
 https://camusdb.github.io/docs/show-statistics,
 https://camusdb.github.io/docs/automatic-analyze,
 https://camusdb.github.io/docs/spill-to-disk,
@@ -585,4 +625,5 @@ https://camusdb.github.io/docs/joins-and-subqueries,
 https://camusdb.github.io/docs/statement-nesting-limit,
 https://camusdb.github.io/docs/data-types,
 https://camusdb.github.io/docs/explain,
-https://camusdb.github.io/docs/sql-expression-syntax
+https://camusdb.github.io/docs/sql-expression-syntax,
+https://camusdb.github.io/docs/engine-stats (join fallbacks)

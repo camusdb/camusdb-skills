@@ -124,6 +124,8 @@ Example: 200,000 candidate rows × 240 ns ≈ 48 ms of distance work.
 
 - A secondary index on the embedding column. Distance is not an
   order-preserving function of the bytes.
+- An expression index. Its expression uses values from the indexed row only,
+  and a distance depends on the query vector.
 - A GIN index. It needs a `jsonb` column.
 - Changing `k`. `LIMIT 10` and `LIMIT 100` measure the same.
 - `{cache=...}` result-cache hints, unless the same query vector repeats. The

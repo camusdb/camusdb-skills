@@ -1,7 +1,7 @@
 # CamusDB MCP server reference
 
-Sources: https://camusdb.github.io/docs/mcp-server and the `camusdb-mcp` repository README
-(https://github.com/camusdb/camusdb-mcp).
+Sources: https://camusdb.github.io/docs/mcp-server and the `camusdb-mcp` repository
+documentation (https://github.com/camusdb/camusdb-mcp).
 
 The MCP server exposes a CamusDB node or cluster to an AI agent through typed MCP tools. It
 speaks MCP over stdio. The MCP client starts the process; you do not run it by hand. It talks
@@ -21,41 +21,41 @@ cd camusdb-mcp
 dotnet build camusdb-mcp.sln
 ```
 
-Binary: `CamusDB.Mcp/bin/Debug/net10.0/CamusDB.Mcp`. The repository README also shows
-`dotnet run --project /path/to/camusdb-mcp/CamusDB.Mcp` as the command, without a prebuild.
+Binary: `CamusDB.Mcp/bin/Debug/net10.0/CamusDB.Mcp`. The repository documentation also shows
+`dotnet run --project /path/to/camusdb-mcp/CamusDB.Mcp` as the command. It builds the server at
+each start.
 
 ## Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CAMUS_MCP_CONNECTION_STRING` | none | Full connection string, e.g. `Endpoint=http://localhost:5095;Database=mydb;Timeout=30`. Wins over `CAMUS_MCP_ENDPOINT`. |
-| `CAMUS_MCP_ENDPOINT` | see the note below | Endpoint, or a comma-separated list used in turn. |
-| `CAMUS_MCP_DEFAULT_DATABASE` | none | Database for a tool call without a `database` argument. Also read from `Database=`. |
-| `CAMUS_MCP_TIMEOUT_SECONDS` | client default, `10` | Command timeout when built from `CAMUS_MCP_ENDPOINT`. |
-| `CAMUS_MCP_MAX_ROWS` | `1000` | Hard cap on `select_query` rows. |
+| `CAMUS_MCP_CONNECTION_STRING` | none | Full connection string, e.g. `Endpoint=http://localhost:5095;Database=mydb;Timeout=30`. When set, `CAMUS_MCP_ENDPOINT` is ignored. |
+| `CAMUS_MCP_ENDPOINT` | `http://localhost:5095` | Endpoint, or a comma-separated list of nodes. |
+| `CAMUS_MCP_DEFAULT_DATABASE` | none | Database for a tool call that omits `database` or leaves it empty. Also read from `Database=`. |
+| `CAMUS_MCP_TIMEOUT_SECONDS` | `10` | Timeout of one statement. Applies only with `CAMUS_MCP_ENDPOINT`. |
+| `CAMUS_MCP_MAX_ROWS` | `1000` | Maximum rows a tool returns. |
 | `CAMUS_MCP_USER` | none | CamusDB user. |
 | `CAMUS_MCP_PASSWORD` | none | Its password. Exchanged once for a bearer token. |
 | `CAMUS_MCP_ACCESS_TOKEN` | none | A bearer token from elsewhere. Used verbatim; never renewed. |
-| `CAMUS_MCP_TOKEN_LIFETIME_SECONDS` | client default, `600` | Fallback token lifetime when the server reports none. |
-
-Always set `CAMUS_MCP_ENDPOINT` or `CAMUS_MCP_CONNECTION_STRING`. The sources disagree on the
-default: the CamusDB docs say `http://localhost:7141` (plain HTTP to the HTTPS port), while the
-camusdb-mcp source and README say `http://localhost:5095`.
+| `CAMUS_MCP_TOKEN_LIFETIME_SECONDS` | `600` | Fallback token lifetime when the server reports none. |
 
 Pair the scheme with the port: `http://host:5095`, or `https://host:7141`. A node has no HTTPS
 listener without `https_certificate`.
 
-Credential precedence: a dedicated `CAMUS_MCP_*` credential variable wins over `User=`,
-`Password=`, `AccessToken=`, `TokenLifetime=` and their aliases `Uid`, `UserId`, `Username`,
-`Pwd` in the connection string. An explicit tool `database` argument wins over
-`CAMUS_MCP_DEFAULT_DATABASE`.
+Credential precedence: a `CAMUS_MCP_*` credential variable replaces the matching connection-string
+key (`User`, `Password`, `AccessToken`, `TokenLifetime`) and its aliases, such as `Uid` and `Pwd`.
+
+The `database` argument of a tool wins over `CAMUS_MCP_DEFAULT_DATABASE`. Without either, a tool
+that needs a database returns `CADB0400`. `select_query` also runs with no database, for a
+statement such as `SHOW DATABASES`. The default database does not limit the agent: a call can name
+any database the MCP user can reach. Limit access with grants.
 
 ## Client configuration
 
 All clients need the same two things: the `command` (the built binary) and the `env` block.
 
 Generic `mcpServers` JSON. Claude Code reads it from `.mcp.json` in the project root
-(shown in the camusdb-mcp README). Claude Desktop uses the same shape in
+(shown in the camusdb-mcp documentation). Claude Desktop uses the same shape in
 `claude_desktop_config.json`.
 
 ```json
@@ -72,7 +72,7 @@ Generic `mcpServers` JSON. Claude Code reads it from `.mcp.json` in the project 
 }
 ```
 
-Without a prebuild (from the camusdb-mcp README):
+Without a prebuild (from the camusdb-mcp documentation):
 
 ```json
 {
@@ -141,56 +141,73 @@ GRANT SELECT ON analytics.* TO mcp;
 | `CADB0518` | Login rate limit, or the limit on concurrent password verifications. Wait. |
 | `CADB0519` | Credentials over plaintext. Use `https://`. |
 
+A failed tool call returns `isError: true` with the code and message, for example
+`An error occurred invoking 'select_query': CADB0517: ...`. For the codes above, the message ends
+with `Hint:` and what to do. The server also logs each failed call on stderr.
+
 ## Tools
 
-The camusdb-mcp source and README list these 23 tools. The CamusDB docs page lists 15 of them:
-the read, query, and write tools. The diagnostic tools and the `insert_rows` options below
-appear only in the camusdb-mcp repository.
+The docs list 25 tools. Each call uses a new connection in autocommit mode, so a transaction never
+continues from one call to the next.
 
 | Tool | Kind | Notes |
 | --- | --- | --- |
-| `list_databases` | read | |
-| `list_tables` | read | |
-| `list_views` | read | Views and materialized views |
-| `list_sequences` | read | `SHOW SEQUENCES` |
-| `list_branches` | read | `SHOW BRANCHES FROM` |
-| `list_ancestors` | read | `SHOW ANCESTORS FROM` |
-| `list_indexes` | read | Omits indexes still backfilling |
-| `get_table_schema` | read | `SHOW COLUMNS FROM` |
-| `show_create` | read | `SHOW CREATE` for a table, view, materialized view, or sequence |
-| `get_table_statistics` | read | `SHOW STATISTICS FOR TABLE` |
-| `get_statement_stats` | diagnostic | `SHOW STATEMENT STATS`. Needs `statement_stats_enabled`. |
-| `get_slow_queries` | diagnostic | `SHOW SLOW QUERIES`. Needs `slow_query_log_enabled`. |
-| `get_index_usage` | diagnostic | `SHOW INDEX USAGE` |
-| `list_running_queries` | diagnostic | `SHOW [CLUSTER] QUERIES`. A non-superuser sees only their own. |
-| `list_connections` | diagnostic | `SHOW [CLUSTER] CONNECTIONS` |
-| `get_engine_stats` | diagnostic | `SHOW ENGINE STATS` |
-| `get_settings` | diagnostic | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS`. Reads only. |
-| `list_extensions` | diagnostic | `SHOW EXTENSIONS` |
-| `select_query` | query | `SELECT`, `SHOW`, or `DESCRIBE`, including set operations. Supports `@name` parameters. |
-| `explain_query` | query | `EXPLAIN`; prefixes a bare `SELECT`. `mode`: `plan`, `logical`, `physical`, `analyze`. |
-| `create_database` | write | Supports `IF NOT EXISTS` |
-| `create_table` | write | Typed column list |
-| `insert_rows` | write | Parameterized; batches of 500 rows, each committed on its own |
+| `list_databases` | schema | |
+| `list_tables` | schema | |
+| `list_views` | schema | Views and materialized views, with populated state and last refresh |
+| `list_sequences` | schema | `SHOW SEQUENCES` |
+| `list_branches` | schema | Branches of a database |
+| `list_ancestors` | schema | Parents of a branch, nearest first |
+| `list_indexes` | schema | Omits indexes still being built |
+| `get_table_schema` | schema | `SHOW COLUMNS` |
+| `list_functions` | schema | Inline C# functions, from `SHOW FUNCTIONS` |
+| `list_triggers` | schema | Triggers of a database, or of one table with `table` |
+| `show_create` | schema | `kind`: `table` (default), `view`, `materialized_view`, `sequence`, `function`, or `trigger` (also needs `table`). `withoutIndexes: true` omits secondary indexes. |
+| `get_table_statistics` | schema | `SHOW STATISTICS FOR TABLE` |
+| `get_statement_stats` | diagnostic | Statement statistics. Collection is off by default. |
+| `get_slow_queries` | diagnostic | The slow query log, newest first. The log is off by default. |
+| `get_index_usage` | diagnostic | Index usage of a database, or of one table |
+| `list_running_queries` | diagnostic | A non-superuser sees only their own. `cluster: true` shows all nodes. |
+| `list_connections` | diagnostic | `cluster: true` shows all nodes. |
+| `get_engine_stats` | diagnostic | Engine metrics of the node |
+| `get_settings` | diagnostic | `SHOW VARIABLES` and the cluster settings. Reads only. |
+| `list_extensions` | diagnostic | C# extensions the node loaded |
+| `select_query` | query | `SELECT`, `SHOW`, `DESCRIBE`, set operations, `WITH`, and `WITH RECURSIVE`. `@name` parameters. `maxRows` lowers the cap; `truncated: true` means more rows exist. |
+| `explain_query` | query | `EXPLAIN`; adds the keyword when missing. `mode`: `plan` (default), `logical`, `physical`, `analyze`. `analyze` executes the query. |
+| `create_database` | write | `ifNotExists: true` |
+| `create_table` | write | Typed columns with optional `primary`, `notNull`, `index`, `unique`, `default` |
+| `insert_rows` | write | Parameterized; chunks of 500 rows, each committed on its own |
 
-Diagnostic tools are read-only. Most need a superuser with auth on, and most report only the node
-that answers. Any other `SHOW` statement runs through `select_query`.
+Schema and diagnostic tools are read-only. Most diagnostic tools need a superuser with auth on,
+report only the node that answers, and take an optional `like` pattern. Any other `SHOW` statement,
+such as `SHOW GRANTS`, runs through `select_query`.
+
+`select_query` binds a JSON string as `STRING`, a boolean as `BOOL`, a 64-bit integer as `INT64`,
+another number with up to 15 significant digits as `FLOAT64`, a longer number as `NUMERIC`,
+`null` as `NULL`, and an array of one JSON type as an array (for `WHERE id = ANY(@ids)`).
 
 `insert_rows` takes three optional inputs:
 
 - `onConflict`: `error` (default) fails the chunk. `do_nothing` skips the row. `upsert` updates the
   stored row and also needs the `UPDATE` privilege.
-- `conflictColumns`: the columns of the unique index that decides a conflict. Without it, `upsert`
-  uses the primary key.
-- `returning`: the columns to read back from each written row, or `["*"]`. This includes generated
-  values, and it needs the `SELECT` privilege.
+- `conflictColumns`: the unique key that `upsert` compares. The default is the primary key.
+- `returning`: the columns to read back from each written row, or `["*"]`. Use it for generated
+  values such as IDs. It needs the `SELECT` privilege.
 
-The guard strips SQL comments before it checks the first keyword. These fail before execution:
+If one chunk fails, the chunks before it stay committed. The write tools accept only names that
+match `^[a-zA-Z_][a-zA-Z0-9_]*` and send every value as a parameter.
 
-- Mutating SQL sent to `select_query` or `explain_query` (`CADB0400`).
+The guard checks the SQL of `select_query` and `explain_query` before it reaches CamusDB. These
+fail with `CADB0400` and are not sent:
+
+- A first keyword outside the allowed list, after skipping comments and opening parentheses.
+  `select_query` allows `SELECT`, `SHOW`, `DESCRIBE`, and `DESC`; `explain_query` allows
+  `EXPLAIN` and `SELECT`.
+- A write after a `WITH` clause, as in `WITH s AS (...) DELETE ...`. After `WITH`, only `SELECT`
+  is allowed. A `WITH` clause the guard cannot read is refused.
 - `nextval` and `setval` calls, because they move a sequence counter.
-- Row-locking reads (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) in
-  `select_query`. `explain_query` accepts them in the plan modes and rejects them under `analyze`.
+- Row-locking reads, such as `SELECT ... FOR UPDATE`, in `select_query`. `explain_query` accepts
+  them in every mode except `analyze`.
 
 ## Rules for an agent workflow
 

@@ -141,8 +141,8 @@ Array columns (`ARRAY(T)` properties):
 
 | LINQ | SQL |
 | --- | --- |
-| `a.Length`, `a.Count()` | `array_length(a)` |
-| `a.Any()` | A length test |
+| `a.Length`, `a.Count()` | `cardinality(a)` |
+| `a.Any()` | `cardinality(a) > 0` |
 | `a.Contains(x)` | `array_contains(a, x)` |
 
 Other queries over array elements are not supported.

@@ -30,6 +30,7 @@ https://camusdb.github.io/docs/error-codes.
 | Secondary indexes per table | 64 | `max_indexes_per_table` | `CADB0408` |
 | Tables per database | 10,000 | `max_tables_per_database` | `CADB0408` |
 | Databases, branches included | 10,000 | `max_databases` | `CADB0408` |
+| Aliases of one database | 8 | Fixed | `CADB0408` |
 | Tables read by one statement, view bodies and subqueries included | 64 | `max_tables_per_statement` | `CADB0564` |
 | View nesting depth | 32 | `max_view_expansion_depth` | - |
 | View expansion and view definition size | See [ddl-syntax.md](ddl-syntax.md#views) | `max_view_*` | `CADB0563` |
@@ -84,13 +85,13 @@ exempt. `TRUNCATE` counts no mutations.
 | `CADB0304` | `ForeignKeyViolation` | Child has no parent; `ADD CONSTRAINT` finds an orphan | Insert the parent first. |
 | `CADB0305` | `ForeignKeyRestrictDelete` | Delete of a referenced parent | Delete the children first. |
 | `CADB0306` | `ForeignKeyRestrictUpdate` | Update of a referenced key of a parent unique index | Update the children first, or keep keys immutable. |
-| `CADB0400` | `InvalidInput` | No primary key; `ADD PRIMARY KEY` on a table that has one; an `UPDATE` of a primary key column; `DESC` on `STRING`/`BYTES`; a key that repeats a column; an `ARRAY` key column; invalid `CHECK`, including a non-boolean condition, a wrong argument count, or `nextval`; a duplicate constraint name; invalid TTL setting; a bad or mistyped default; bare `DROP INDEX name`; `JSONB` as an ordered key; wrong GIN index shape; a reserved `__camus_rel_` or `__camus_col_` name; comparison of types with no rule; a lone UTF-16 surrogate half in a string parameter or row write; a constant division by zero; interval overflow; `0xFF` as a literal | Fix the DDL or the statement. |
+| `CADB0400` | `InvalidInput` | No primary key; `ADD PRIMARY KEY` on a table that has one; an `UPDATE` of a primary key column; `DESC` on `STRING`/`BYTES`; a key that repeats a column; an `ARRAY` key column; invalid `CHECK`, including a non-boolean condition, a wrong argument count, or `nextval`; a duplicate constraint name; invalid TTL setting; a bad or mistyped default; bare `DROP INDEX name`; `JSONB` as an ordered key; wrong GIN index shape; a reserved `__camus_rel_` or `__camus_col_` name; comparison of types with no rule; an invalid date or timestamp literal in a new `CHECK`; a lone UTF-16 surrogate half in a string parameter or row write; a constant division by zero; interval overflow; `0xFF` as a literal | Fix the DDL or the statement. |
 | `CADB0401` | `UnknownType` | A write with no conversion to the column type, such as `'30'` into `INT64` | Write a `CAST`. |
 | `CADB0403` | `DuplicateColumn` | Same column twice, or rename to an existing column | Rename. |
 | `CADB0404` | `UnknownColumn` | Reference to a missing column | Check the name. |
-| `CADB0406` | `SqlSyntaxError` | Syntax from another database; an unknown character, a non-breaking space, or a byte-order mark outside a literal (the message gives line and column) | See [ddl-syntax.md](ddl-syntax.md). Check copied SQL for invisible characters. |
+| `CADB0406` | `SqlSyntaxError` | Syntax from another database; an unknown character, a non-breaking space, or a byte-order mark outside a literal; a backtick name with characters other than ASCII letters, digits, and underscores (the message gives line and column) | See [ddl-syntax.md](ddl-syntax.md). Check copied SQL for invisible characters. |
 | `CADB0407` | `InvalidAstStmt` | Unknown function, for example in a new `CHECK` | Check the function name. |
-| `CADB0408` | `SchemaLimitExceeded` | Index over 32 columns; name or count limit | Reduce the schema object, or raise the setting. |
+| `CADB0408` | `SchemaLimitExceeded` | Index over 32 columns; name or count limit; a ninth database alias | Reduce the schema object, or raise the setting. |
 | `CADB0414` | `ColumnStorageNotApplicable` | `STORAGE` on a fixed-width type | Remove the clause. |
 | `CADB0415` | `InvalidForeignKeyDefinition` | Bad target, type mismatch, view, other database | Reference a primary key or unique index. |
 | `CADB0416` | `ForeignKeyCycle` | Cycle across two or more tables | Remove one reference. |
@@ -114,8 +115,8 @@ exempt. `TRUNCATE` counts no mutations.
 | `CADB0528` | `ViewRecursionDetected` | View dependencies form a cycle | Remove the cycle. |
 | `CADB0529` | `CannotChangeViewShape` | `CREATE OR REPLACE VIEW` changes existing columns | Add columns at the end only, or drop and create. |
 | `CADB0530` | `DependentObjectsExist` | Drop or truncate of an object a foreign key or view needs; drop of a column a `CHECK` reads (the message names it); drop or rename of a column a trigger names | Drop the dependent object first. |
-| `CADB0533` | `FeatureNotSupported` | `CASCADE`, `SET NULL`, `DEFERRABLE`, `MATCH FULL`, TTL parent; `NUMERIC(p, s)`; `CYCLE` on a sequence; `SET c = DEFAULT` on a sequence default; an upsert or a joined write on a view | Use a supported form. |
-| `CADB0538` | `StatementNotAllowedInTransaction` | `TRUNCATE`, `REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`, `CREATE` or `REFRESH MATERIALIZED VIEW`, or `RELINK` in a transaction; schema changes in a second database; a scan-type change after writes to a committed table | Run it in autocommit, or reorder the transaction. |
+| `CADB0533` | `FeatureNotSupported` | `CURRENT_TIMESTAMP(3)` in a default; `CASCADE`, `SET NULL`, `DEFERRABLE`, `MATCH FULL`, TTL parent; `NUMERIC(p, s)`; `CYCLE` on a sequence; `SET c = DEFAULT` on a sequence default; an upsert or a joined write on a view | Use a supported form. |
+| `CADB0538` | `StatementNotAllowedInTransaction` | An unsupported change or a row write on a shared object in a `BEGIN EDITION` transaction; `TRUNCATE`, `REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`, `CREATE` or `REFRESH MATERIALIZED VIEW`, or `RELINK` in a transaction; schema changes in a second database; a scan-type change after writes to a committed table | Run it in autocommit, or reorder the transaction. |
 | `CADB0542` | `SequenceAlreadyExists` | A new object takes a sequence's name | Rename. |
 | `CADB0545` | `InvalidSequenceDefinition` | Non-positive increment, `CACHE` below 1, `MAXVALUE` below `MINVALUE` | Fix the options. |
 | `CADB0547` | `SequenceCallNotAllowedHere` | `nextval` outside `INSERT`, defaults, or a top-level `SELECT` without `FROM` | Move the call. |

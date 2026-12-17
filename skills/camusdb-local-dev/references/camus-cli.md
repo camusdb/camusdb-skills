@@ -33,15 +33,30 @@ Endpoint=http://localhost:5095;Database=<database>;Protocol=rest
 - No `Protocol=` in `-c`: the shell tries gRPC, then REST, against the given endpoint.
 - `Protocol=grpc` or `Protocol=rest`: the shell uses only that protocol. No fallback.
 - No `Database=`: the shell starts with no selected database.
-- The shell connects at startup, so a wrong endpoint fails at once.
-- A comma-separated `Endpoint` list is not failover. The shell checks the first node at startup and
-  sends statements to the nodes in turn. A stopped node fails the startup or the statement sent to it.
+- The shell connects at startup. If it cannot reach any endpoint, it fails at once.
+- `Endpoint` can be a comma-separated list of the nodes of a cluster. See "Connect to a cluster".
 
 ```bash
 camus-cli -c "Endpoint=http://localhost:5095;Database=mydb;Protocol=rest"
 camus-cli -c "Endpoint=http://localhost:5096;Database=mydb;Protocol=grpc"
-camus-cli -c "Endpoint=http://node1:5096,http://node2:5096;Database=mydb;Protocol=grpc"
+camus-cli -c "Endpoint=https://node1:5096,https://node2:5096,https://node3:5096;Database=mydb;Protocol=grpc"
 ```
+
+### Connect to a cluster
+
+Give the shell several nodes, and it continues to work when one stops.
+
+- At startup, it connects to the first node that answers. Then it sends the statements to the nodes
+  in turn.
+- If it cannot reach a node, it prints a warning, sends the statement to the next node, and skips
+  the stopped node for 30 seconds.
+- On a cluster with a Raft certificate, the gRPC port uses TLS. Write its address with `https://`.
+
+| Situation | Result |
+| --- | --- |
+| The node stops during an open transaction on it | The transaction is rolled back. Run it again from `BEGIN`. |
+| The node stops while it runs a statement | The shell does not send the statement again. The node may have run it, so check the data before you repeat a write. |
+| The other nodes elect a new leader | A statement can return `CADB0504`. Run it again. |
 
 Extra connection-string keys shown in the docs:
 
@@ -79,6 +94,8 @@ Extra connection-string keys shown in the docs:
 | `CAMUS_PASSWORD` | `-p`. Keeps the password off the process command line. |
 | `CAMUS_ACCESS_TOKEN` | `--token` |
 | `CAMUS_FORCE_RICH` | `1`, `true`, or `yes` forces the rich editor. |
+
+`camus-dump` reads other names: `CAMUSDB_PASSWORD` and `CAMUSDB_ACCESS_TOKEN`.
 
 ## Shell commands (not server SQL)
 
@@ -126,8 +143,8 @@ camus-cli app -e "select id, name from users" --format json | jq '.[].name'
   bodies (`$$ ... $$`, `$tag$ ... $tag$`), and `--` or `/* */` comments.
 - `#` starts a comment only before the first token of a statement. After it, `#` is an operator,
   so `SELECT 1 # note` returns `CADB0406`. Use `--` for a trailing comment.
-- Files stream. A dump larger than RAM works. At the first failed statement, `-f` prints the error
-  and the line of the statement.
+- Files stream. A dump larger than RAM works. At the first failed statement, `-f` prints the file and
+  the line where that statement starts, such as `schema.sql:42`. Then it prints the error.
 - JSON: one array of objects per result set; no rows writes `[]`. YAML: one sequence per result
   set, separated by `---`. DDL writes no document. Status lines and errors go to stderr.
 - JSON types: `NUMERIC` is a string, `BYTES` is base64, `INTERVAL` is ISO-8601, `NULL` is null,
@@ -201,11 +218,13 @@ camus-cli app --token "$CAMUS_ACCESS_TOKEN"
 
 ```text
 backup full | incremental <parent-id> | coordinated | list | chain <leaf-id> | gc preview | gc
+backup restore <leaf-backup-id> to '<folder>' [at '<UTC time>']
 ```
 
 - Backups are node-wide and need `kahuna.backup_dir`. Otherwise `CADB0700`.
 - They need a superuser with auth on. With auth off, only a loopback caller may run them.
-- The shell cannot restore. For backup and restore workflows, see
+- `backup restore` writes a backup chain to a new directory on the server. The running server does
+  not change. For the full procedure, use the `camusdb-migrations-and-recovery` skill or
   https://camusdb.github.io/docs/backup-and-restore.
 
 ## History

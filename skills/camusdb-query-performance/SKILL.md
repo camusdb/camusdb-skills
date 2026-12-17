@@ -1,6 +1,6 @@
 ---
 name: camusdb-query-performance
-description: Diagnoses and fixes slow CamusDB SQL queries. Covers SHOW STATEMENT STATS, SHOW SLOW QUERIES, SHOW QUERIES, SHOW INDEX USAGE, EXPLAIN and EXPLAIN (ANALYZE) plans (table-scan, index-range-scan, index-only=true, gin-scan, topk, top_k, hash-join, merge-join, index-nested-loop-join, computed_once, actual_time_ms, estimate_trace, gather), SHOW STATISTICS FOR, ANALYZE TABLE, CREATE INDEX with INCLUDE or expressions, DROP INDEX, @{FORCE_INDEX=...}, {cache=...} result-cache hints and EVICT CACHE, AS OF SYSTEM TIME reads, correlated subqueries, WITH and WITH RECURSIVE CTEs, LATERAL joins, spill to disk, statement_timeout_ms and statement limits, distributed queries, SHOW RANGES, key-range sharding and SQL routing advice. Use when a CamusDB query is slow, a plan looks wrong, estimates differ from actual rows, a query does a full scan or spills, an index looks unused, or errors CADB0549, CADB0536, CADB0507, CADB0556, CADB0560, CADB0561, CADB0562 or CADB0564 appear.
+description: Diagnoses and fixes slow CamusDB SQL queries. Covers SHOW STATEMENT STATS, SHOW SLOW QUERIES, SHOW QUERIES, SHOW INDEX USAGE, SHOW CLUSTER INDEX USAGE, EXPLAIN and EXPLAIN (ANALYZE) plans (table-scan, index-range-scan, index-only=true, gin-scan, topk, top_k, hash-join, merge-join, index-nested-loop-join, hash-semi-join, index-semi-join, anti-join, computed_once, estimate_trace, gather), SHOW STATISTICS FOR, ANALYZE TABLE, CREATE INDEX with INCLUDE or expressions, DROP INDEX, @{FORCE_INDEX=...}, {cache=...} result-cache hints and EVICT CACHE, AS OF SYSTEM TIME reads, correlated subqueries, WITH and WITH RECURSIVE CTEs, LATERAL joins, spill to disk, statement_timeout_ms and statement limits, distributed queries, SHOW RANGES, key-range sharding and SQL routing advice. Use when a CamusDB query is slow, a plan looks wrong, estimates differ from actual rows, a query does a full scan or spills, an index looks unused, or errors CADB0549, CADB0536, CADB0507, CADB0556, CADB0560, CADB0561, CADB0562 or CADB0564 appear.
 ---
 
 # CamusDB query performance
@@ -53,8 +53,9 @@ never sees that statement.
   `SET CLUSTER SETTING slow_query_log_enabled = true` (threshold
   `slow_query_log_threshold_ms`, default 1000). In a row, read `full_scan`,
   `spilled`, `rows_read` and `rows_returned`.
-- `SHOW STATEMENT STATS` and `SHOW SLOW QUERIES` need a superuser when
-  authentication is on. Both are node-local and in memory only.
+- With authentication on, `SHOW STATEMENT STATS`, `SHOW SLOW QUERIES` and
+  `SHOW INDEX USAGE` need a superuser or `MONITOR ON *.*`. `MONITOR` masks the literals
+  of other users as `?`. All are node-local and in memory only.
 - `SHOW CLUSTER QUERIES` lists every node. Past
   `cluster_activity_max_concurrent_fan_outs` it fails with `CADB0558`. Retry it.
 - Stop a runaway read with `CANCEL QUERY '<query_id>'`. Only reads are
@@ -109,8 +110,8 @@ after you measure. Plain `EXPLAIN` of it takes no lock.
 | `rows_read = 0` on an index scan | Covered read. No primary-row fetch. |
 | High `kv_scan_entries` on `table-scan` | Full scan. Look for a usable index. |
 | `ran=nested-loop-rescan` on a join | Right side reread for each left row. Index the right join key. |
+| `hash-semi-join` with many inner rows | No index on the inner key, or the hash was cheaper. |
 | `ran=grace-hash` on a join | Hash join spilled to disk. |
-| `ran=nested-loop-fallback` on a join | Spill is off and the hash build passed `hash_join_max_build_rows` or `hash_join_max_build_bytes`. |
 
 ### 4. Check statistics
 
@@ -125,7 +126,7 @@ ANALYZE TABLE orders;
   stays off for this table.
 - `stale_mutations` near `estimated_rows`: distributions are old.
 - Run `ANALYZE TABLE` after a bulk load, a `TRUNCATE` and refill, or a big
-  change in data distribution.
+  change in data distribution. It reads the whole table.
 - Automatic analyze is on by default. It re-analyzes when mutations reach
   `0.20 × row_count + 500`. It sweeps every 60 s.
 - Statistics are cached per node. Run `SHOW STATISTICS` on the node that ran
@@ -134,8 +135,6 @@ ANALYZE TABLE orders;
   Change the query or the index, not the statistics.
 
 ### 5. Fix
-
-Pick the smallest fix that matches the diagnosis.
 
 **Index the filter, join and sort columns.** Equality columns go first, then
 one range column:
@@ -171,22 +170,23 @@ Without such an index, `topk` still bounds memory but reads every candidate.
 **Drop an unused index.** An index that no statement reads still costs writes:
 
 ```sql
-SHOW INDEX USAGE FROM orders;
+SHOW CLUSTER INDEX USAGE FROM orders;   -- one row per index and node
 DROP INDEX orders_legacy_ref_idx ON orders;
 ```
 
-- Drop only when `reads` and `constraint_reads` are 0 and `writes` is not 0, over
-  a long `tracked_since` window, on every node. Counts reset on restart.
+- Drop only when `reads` and `constraint_reads` are 0 and `writes` is not 0 on every
+  node. Check that no row has an `error`, that `counting` is true on all, and that the
+  latest `tracked_since` covers the workload. A restart resets the counts.
 - Do not drop a unique index or a primary key because `reads` is 0. It enforces
-  a constraint.
-- `SHOW INDEX USAGE` needs a superuser. Plain `EXPLAIN` adds no count.
+  a constraint. Think of jobs that run monthly. Plain `EXPLAIN` adds no count.
 
-**Rewrite.** Turn `IN (SELECT ...)` and `NOT IN (SELECT ...)` into index-backed
-semi-joins and anti-joins by indexing the inner column. Index the correlated
-columns of an `EXISTS`. Use qualified names in joins.
+**Rewrite.** An `IN`, `NOT IN`, `EXISTS` or `NOT EXISTS` subquery can run as a semi-join
+or an anti-join, with a hash table or with index probes. Keep it a direct `AND`
+condition of the `WHERE`, not under `OR` or `NOT`. Index the inner key column when the
+outer side is small. Use qualified names in joins.
 
-- An uncorrelated subquery runs once. A correlated one runs per outer row; a
-  simple one-table `EXISTS` seeks an index on its correlated columns. See
+- Other uncorrelated subqueries run once. Other correlated ones, a correlated `IN`
+  included, run per outer row. See
   [references/planner-rules.md](references/planner-rules.md#subqueries).
 - A column in an `IN` list, such as `IN (preferred_status, 'pending')`, makes
   the list per row. It is not an index seek.
@@ -250,6 +250,8 @@ counters drop. Repeat with production-like data and statistics.
 - **Pattern predicates never drive an index.** `LIKE`, `ILIKE`, `~`, `~*`,
   `!~`, `!~*` are residual filters. The histogram still prices `LIKE`, `ILIKE`.
 - **A predicate on an `INCLUDE` column is a filter**, not an index bound.
+- **`IS NULL` can seek** an ordered non-unique index. A unique index cannot serve it,
+  and `IS NOT NULL` is a filter.
 - **Keep an indexed column outside the calculation.**
   `created_at > now() - INTERVAL '7 days'` can use an index range.
   `created_at + INTERVAL '7 days' > now()` cannot.
@@ -310,12 +312,8 @@ for `gather`, broadcast joins, `SHOW RANGES`, parallel scans and routing advice.
 - Declaring a `DESC` key on a `STRING` or `BYTES` column. CamusDB rejects it with
   `CADB0400`.
 - Trusting `estimated_cost` as milliseconds. It is unitless model work.
-- Treating a missing `ON` condition in `EXPLAIN` as skipped. Hash and merge joins
-  show only key pairs. A final post-join filter has no row.
 - Adding a cache hint to a join, a view read or inside `BEGIN ... COMMIT`. It has
   no effect.
-- Expecting `pg_stat_statements` or `pg_stat_user_indexes`. Use
-  `SHOW STATEMENT STATS` and `SHOW INDEX USAGE`.
 - Putting a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`
   or a grouped, aggregate or windowed select list. It fails with `CADB0533`. A
   subquery in `ORDER BY` or `GROUP BY` fails with `CADB0400`.
@@ -347,4 +345,5 @@ for `gather`, broadcast joins, `SHOW RANGES`, parallel scans and routing advice.
   `joins-and-subqueries`, `sql-queries`, `sql-expression-syntax`,
   `sql-fromless-select`, `distributed-queries`, `data-types`,
   `functions-datetime`, `functions-set-returning`, `views`,
-  `statement-nesting-limit`, `settings-reference`.
+  `statement-nesting-limit`, `settings-reference`, `camusdb-dba` (a tool that collects
+  this evidence over time).

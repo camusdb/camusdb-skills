@@ -31,7 +31,7 @@ limits, the mutation math, batching patterns, hot rows, and the priority gate.
 Notes:
 
 - CamusDB checks the lifetime at range-lock acquisition and at commit. After the
-  limit, `COMMIT` gives `CADB0505`. So does a statement that reads rows the
+  limit, the transaction cannot commit. `COMMIT` gives `CADB0505`. So does a statement that reads rows the
   transaction has not read or changed yet, such as an `UPDATE` or a `DELETE`.
   An `INSERT`, or an `UPDATE` of a row already read, can still succeed, but the
   `COMMIT` fails.
@@ -251,7 +251,9 @@ kahuna:
 A read-committed autocommit `SELECT` holds no session. The gate never defers it.
 
 To make background work cheaper, use a rate limit, not priority. Examples are
-`auto_analyze_max_rows_per_second` and `auto_analyze_load_pause_threshold`.
+`auto_analyze_max_rows_per_second` and `auto_analyze_load_pause_threshold`. The
+threshold (default `16`) counts the explicit transactions plus the HTTP and gRPC
+requests in progress on the node. `0` or less turns the pause off.
 
 ## Idle and abandoned transactions
 

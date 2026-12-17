@@ -58,8 +58,8 @@ several partitions commit atomically.
 - An HLC timestamp has a node id `N`, a physical time in milliseconds `L`, and a
   counter `C`. CamusDB prints it as `HLC(N:L:C)`, for example
   `HLC(1:1795038481949:17)`. Timestamps sort by `L`, then `C`, then `N`.
-- The commit timestamp is at least as new as the start timestamp and as every
-  value the transaction modified or depended on.
+- The commit timestamp is newer than the start timestamp, and newer than every value
+  the transaction modified or depended on.
 - The order is logically consistent. It is not tied to real time. CamusDB has no
   externally consistent commit-wait guarantee.
 - A read at a timestamp can miss a commit from a node with a later clock. The

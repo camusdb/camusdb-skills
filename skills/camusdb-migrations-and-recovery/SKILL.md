@@ -1,6 +1,6 @@
 ---
 name: camusdb-migrations-and-recovery
-description: Plans and runs safe CamusDB schema changes and recovers lost data. Covers online DDL (ALTER TABLE, CREATE INDEX, DROP INDEX, staged states, backfill), transactional DDL (BEGIN ... COMMIT migrations, transactional_ddl_enabled), rehearsal on a branch (CREATE DATABASE ... BRANCH FROM, SHOW BRANCHES, SHOW ANCESTORS), batched backfills and UPDATE ... FROM under the mutation limit, AS OF SYSTEM TIME recovery, SHOW ORPHAN TABLES, SHOW ORPHAN DATABASES and RELINK TO, TRUNCATE recovery, physical backups and PITR (/v1/backups, /v1/restore, camus-cli backup, pitr_bootstrap_from), camus-dump and reimport across storage revisions, Solarium, key_range_sharding, and WAL recovery. Use when writing or applying a migration, after an accidental DROP, DELETE, UPDATE or TRUNCATE, when setting up backups, before a server upgrade, or on CADB0502, CADB0503, CADB0506, CADB0509, CADB0510, CADB0530, CADB0534, CADB0537, CADB0538, CADB0539, CADB0600, CADB0847, CADB0850, CADB0837 or a CADB07xx backup error.
+description: Plans and runs safe CamusDB schema changes and recovers lost data. Covers online DDL (ALTER TABLE, CREATE INDEX, DROP INDEX, backfill), transactional DDL (BEGIN ... COMMIT), schema editions (BEGIN EDITION, SHOW EDITIONS, COMPLETE EDITION, database@edition) for zero-downtime renames and type changes, database aliases (ALIAS = true), rehearsal on a branch (CREATE DATABASE ... BRANCH FROM, SHOW BRANCHES), batched backfills and UPDATE ... FROM under the mutation limit, AS OF SYSTEM TIME recovery, SHOW ORPHAN TABLES, SHOW ORPHAN DATABASES and RELINK TO, TRUNCATE recovery, physical backups and PITR (/v1/restore, camus-cli backup, pitr_bootstrap_from), camus-dump and reimport, and WAL recovery. Use when writing or applying a migration, after an accidental DROP, DELETE, UPDATE or TRUNCATE, when setting up backups, before a server upgrade, or on CADB0503, CADB0506, CADB0509, CADB0510, CADB0530, CADB0534, CADB0537, CADB0538, CADB0539, CADB0600, CADB0847, CADB0850, CADB0853 to CADB0859, CADB0837 or a CADB07xx error.
 ---
 
 # CamusDB migrations and recovery
@@ -109,17 +109,13 @@ checkpointed and resumes after a restart or a schema leader change. A batch
 that loses a row lock to a writer is retried without limit, so a busy table is
 still indexed, only more slowly.
 
-Common `ALTER TABLE` and index forms (the full catalog is in the reference):
+Common forms (the full catalog is in the reference):
 
 ```sql
-ALTER TABLE robots ADD COLUMN model STRING NULL;
-ALTER TABLE robots DROP COLUMN model;
 ALTER TABLE machines RENAME COLUMN name TO display_name;
 ALTER TABLE robots ADD INDEX robots_kind_idx (kind) INCLUDE (name, year);
-CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)));
 DROP INDEX IF EXISTS robots.robots_kind_idx;
 ALTER TABLE products ADD CONSTRAINT positive_price CHECK (price > 0);
-ALTER TABLE weather ADD CONSTRAINT weather_city_fk FOREIGN KEY (city) REFERENCES cities (name);
 ALTER TABLE employees ALTER COLUMN name SET NOT NULL;
 ```
 
@@ -140,38 +136,32 @@ Rules the agent must respect:
   view, a foreign key, or a `CHECK` constraint that uses the target. You also
   cannot drop a column that an index uses (key, `INCLUDE`, or expression). Drop
   the index or constraint first.
-- **No type change in place.** Add a new column, backfill it, switch readers,
-  then drop the old column. Drop and recreate an index to change `INCLUDE`.
+- **A type change needs a schema edition.** Without one, add a new column, backfill
+  it, switch readers, then drop the old column.
 - **A dropped column is gone for good.** Time travel reads through the current
   schema, so it cannot project a dropped column. Copy the column out first.
-- **A transaction pins the schema** of the tables and views it uses. A
-  concurrent schema change can make a later statement or the commit fail with
-  the retryable `CADB0502`. Retry it from `BEGIN`.
+- **A transaction pins the schema** of its tables and views. A concurrent schema
+  change fails a later statement or the commit with `CADB0502`. Retry from `BEGIN`.
 - **DDL on another table does not wait.** A backfill or validation holds only
   its own table, in standalone and cluster mode. DDL on that table waits.
   Let staged changes on a source finish before you branch it.
-- **Drops purge in the background.** An autocommit `DROP INDEX` is staged, and
-  its entries are deleted after it returns. The name is free at once.
-  `DROP TABLE ... FORCE` and a table drop in a branch also purge later.
+- **Drops purge in the background.** An autocommit `DROP INDEX` deletes its entries
+  after it returns. The name is free at once.
 - **A failed `ADD COLUMN` or `ADD CONSTRAINT` leaves nothing.** Rerun it.
-- **Read the schema before you rerun a failed DDL.** After a schema leader
-  handover, the statement answers from what the new leader did. A `CADB0099`
-  change can still commit. `CADB0504` means nothing was committed.
+- **Read the schema before you rerun a failed DDL.** A `CADB0099` change can still
+  commit. `CADB0504` means nothing was committed.
 - **Quiesce writers before adding a foreign key.** A long transaction that
   wrote an orphan row before the constraint existed can still commit it.
 
 ### Transactional DDL
 
-`transactional_ddl_enabled` is on by default (check it with
-`SHOW VARIABLES LIKE 'transactional_ddl_enabled';`). Inside `BEGIN ... COMMIT`,
-schema changes and row writes commit together, and `ROLLBACK` discards both.
+`transactional_ddl_enabled` is on by default. Inside `BEGIN ... COMMIT`, schema changes and row writes commit together, and `ROLLBACK` discards both.
 Later statements in the transaction see the new schema.
 
 ```sql
 BEGIN;
 CREATE TABLE order_statuses (code STRING PRIMARY KEY, label STRING);
 INSERT INTO order_statuses (code, label) VALUES ('pending', 'Pending');
-ALTER TABLE orders ADD COLUMN status_code STRING NULL;
 COMMIT;
 ```
 
@@ -192,6 +182,24 @@ COMMIT;
   Do not run the work again.
 
 Full rules and error codes: [references/online-ddl.md](references/online-ddl.md).
+
+### Old and new application versions at the same time
+
+A rename, a drop, or a type change breaks the application instances that still run
+the old version. Put the change in a schema edition:
+
+```sql
+BEGIN;
+BEGIN EDITION 'v2';                  -- first schema statement of the transaction
+ALTER TABLE orders RENAME COLUMN note TO delivery_note;
+COMMIT;
+-- old application: database `shop` or `shop@base`; new application: `shop@v2`
+ALTER DATABASE shop COMPLETE EDITION 'v2';   -- after the old application stops
+```
+
+Completion removes the old columns. Ask the user first. To rename the database
+itself, use `WITH (ALIAS = true)`. Read
+[references/editions-and-aliases.md](references/editions-and-aliases.md) first.
 
 ## Key rules for data backfills
 
@@ -251,16 +259,13 @@ Raise the cap only with the user's consent, and only temporarily
 - **Put changed values back from a side table.** `AS OF SYSTEM TIME` does not
   work directly with `UPDATE`. Copy the old rows with CTAS, then run
   `UPDATE ... FROM` the copy.
-- **`RELINK TO` always creates a new name.** Copy the orphan id exactly. Run it
-  in autocommit. Recovered tables come back without foreign keys. Add them
+- **`RELINK TO` needs a free name.** Copy the orphan id exactly. Run it in autocommit. Recovered tables come back without foreign keys. Add them
   again with `ALTER TABLE ... ADD CONSTRAINT`.
 
 ```sql
 SHOW ORPHAN DATABASES;
 CREATE DATABASE sales_recovered RELINK TO '7';
-
-USE sales;
-SHOW ORPHAN TABLES;
+SHOW ORPHAN TABLES;                                  -- in the current database
 CREATE TABLE orders_recovered RELINK TO 'A0';
 CREATE TABLE orders_before_truncate RELINK TO '1~retired';
 ```
@@ -269,8 +274,8 @@ CREATE TABLE orders_before_truncate RELINK TO '1~retired';
 
 - **Physical backups** cover a whole node, and are off until you set
   `kahuna.backup_dir`. Use the HTTP API (`/v1/backups/*`, `/v1/restore`, port
-  `5095`) or `camus-cli backup ...` (no restore). A restore is offline into a
-  fresh directory. See [references/backup-and-restore.md](references/backup-and-restore.md).
+  `5095`) or `camus-cli backup ...` (`backup restore` needs 0.20.4). A restore is
+  offline into a fresh directory. See [references/backup-and-restore.md](references/backup-and-restore.md).
 - **Add a node to a running cluster from a backup** with a seeded join
   (`pitr_bootstrap_from`). A restored data root started alone loses its data to
   the leader's snapshot.
@@ -291,8 +296,8 @@ CREATE TABLE orders_before_truncate RELINK TO '1~retired';
 ## Upgrade a server
 
 An upgrade can change how stored objects behave: integer ranges, `LIKE`
-escapes, operator grouping, reserved words (`USING`, `LATERAL`), view column
-types, and expression indexes. Rehearse the upgrade on a branch, inspect
+escapes, operator grouping, reserved words (`USING`, `CURRENT_DATE`), date patterns,
+view column types, and expression indexes. Rehearse the upgrade on a branch, inspect
 `SHOW CREATE TABLE` and `SHOW CREATE VIEW`, and keep all nodes on one version
 when results must agree. Read
 [references/upgrade-behavior.md](references/upgrade-behavior.md) first.
@@ -327,6 +332,8 @@ Each of these needs a logical dump and reimport into a new target. See
 
 - [references/online-ddl.md](references/online-ddl.md): read before any
   `ALTER TABLE`, index, `BEGIN ... COMMIT` migration, or backfill, or on a DDL error.
+- [references/editions-and-aliases.md](references/editions-and-aliases.md): read before
+  a rename, a drop, or a type change under live traffic, and for a database rename.
 - [references/branching.md](references/branching.md): read when creating,
   inspecting, or dropping branches.
 - [references/recovery-playbook.md](references/recovery-playbook.md): read
@@ -340,7 +347,8 @@ Each of these needs a logical dump and reimport into a new target. See
 
 Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 `sql-schema`, `sql-indexes`, `distributed-schema`,
-`sql-transactions#transactional-schema-changes`, `database-branching`,
+`sql-transactions#transactional-schema-changes`, `schema-editions`,
+`database-aliases`, `database-branching`,
 `transaction-limits`, `time-travel-reads`, `insert-select-and-ctas`,
 `recover-dropped-objects`, `truncate-table`, `check-constraints`,
 `foreign-keys`, `materialized-views`, `sequences`, `backup-and-restore`,

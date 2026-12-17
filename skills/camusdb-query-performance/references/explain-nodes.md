@@ -94,7 +94,7 @@ indented. Use `depth` to find each subtree and to tell siblings apart.
 | `table-scan` | Full table scan, or an end-to-end scan of a forced index | `table=<name>`; forced adds `, forced-index=<name>` |
 | `index-lookup` | Equality on a unique index (`~pk` or `UNIQUE`) | `index=<name>, key=<value>`; covered adds `, index-only=true` |
 | `index-range-scan` | Range predicate, `BETWEEN`, equality on a non-unique index, or an ordered index read | `index=<name>, from>=<v>, to<<v>`; covered adds `index-only=true` |
-| `index-in-list` | `col IN (v1, v2, ...)` on an indexed column | `index=<name>, values=<n>` (distinct values probed) |
+| `index-in-list` | `col IN (v1, v2, ...)` on an indexed column | `index=<name>, values=<n>` (distinct values probed). `prefix=<n>` shows the number of columns that equalities fix before it |
 | `gin-scan` | A JSONB predicate served by a GIN index. A `filter` above it checks each candidate | `index=<name>, groups=<n>, entries=<m>` |
 | `filter` | Residual predicate not served by the index | `<expr>` |
 | `aggregate` | `GROUP BY` or an aggregate function | `group=[...], aggs=[...]`; a grouped top k adds `top_k=[<alias> ASC/DESC, k: <n>]` |
@@ -105,9 +105,9 @@ indented. Use `depth` to find each subtree and to tell siblings apart.
 | `limit` | `LIMIT` / `OFFSET` | `<n>` or `<n> offset <m>` |
 | `project` | Final projection | none |
 | `distinct` | `SELECT DISTINCT` | `streaming: true` or `hash` |
-| `semi-join` | `IN (subquery)` over an indexed inner column | `outer=<col>, inner=<table>.<col>, index=<name>` |
-| `anti-join` | `NOT IN (subquery)`, indexed inner column that is `NOT NULL` | same as `semi-join` |
-| `null-aware-anti-join` | `NOT IN (subquery)`, indexed nullable inner column | same as `semi-join` |
+| `hash-semi-join`, `index-semi-join` | Eligible `IN (subquery)` or correlated `EXISTS`. The prefix is the method | `outer=<col>, inner=<table>.<col>` for each key, then `index=`, `inner-filter=` and `residual=` when they apply |
+| `hash-anti-join`, `index-anti-join` | Eligible `NOT EXISTS`, or `NOT IN` when both key columns are `NOT NULL` | same as a semi-join |
+| `hash-null-aware-anti-join`, `index-null-aware-anti-join` | Eligible `NOT IN` with a nullable key column | same as a semi-join |
 | `nested-loop-join` | Join without a usable right index or equality key | `on=<expr>, right=<alias>`; a `LATERAL` right side adds `lateral` |
 | `index-nested-loop-join` | Right side has an index on the join key | `on=<expr>, index=<name>, left=<col>, right=<col>` |
 | `hash-join` | Equi-join with an in-memory hash table | `on=<left>=<right>, build=<alias>`; a filter pushed to the right table adds `build-filter=` or `probe-filter=` |
@@ -202,7 +202,8 @@ The engine renderer (`PlanRenderer.cs`) emits these suffixes.
 
 | Suffix | Meaning |
 | --- | --- |
-| `ran=grace-hash` | Hash join spilled and ran as a Grace hash join |
+| `ran=index`, `ran=hash` | On a semi-join or an anti-join: the method that ran |
+| `ran=grace-hash` | Hash join spilled and ran as a Grace hash join. Also on a semi-join or an anti-join |
 | `ran=nested-loop-fallback` | Spill is off, and the hash build passed `hash_join_max_build_rows` (default 1,000,000) or `hash_join_max_build_bytes` (default 1 GiB estimated). Also counted in `join.nested_loop_fallbacks` of `SHOW ENGINE STATS` |
 | `ran=nested-loop-rescan` | Nested-loop join reread its right side for every left row |
 | `lateral-runs=<n>` | Left rows for which a `nested-loop-join` ran its `LATERAL` body |
@@ -327,6 +328,8 @@ when estimated entries reach the 40 % breakeven.
 | `sort` under `limit` | No index for the order, or a bound condition failed | Index matching the `ORDER BY` columns and direction |
 | `topk` with huge `rows_read` | Bounded sort, but every candidate is read | Index that supplies the order, or a tighter `WHERE` |
 | `index-range-scan` without `index-only=true` | Query needs columns outside the index | `INCLUDE` the missing columns |
+| `hash-semi-join` or `hash-anti-join` with a large inner scan | The planner found no index on the inner key, or the hash was cheaper | Index the inner key, then compare with `FORCE_INDEX` on the inner table |
+| A subquery in `WHERE` and no join node | It is under `OR`, `NOT` or `CASE`, or it is a correlated `IN` | Write it as an `AND` condition, or as `EXISTS` with an equality key |
 | `distinct hash` | Columns not `NOT NULL`, or not in index order | Index the distinct columns, make them `NOT NULL` |
 | `nested-loop-join` | No equality key or no right-side index | Add an equality `ON` and index the right join key |
 | `ran=nested-loop-rescan` | Volatile right-side filter, or a large right side with spill off | Remove the volatile call, enable spill, or index the right join key |
@@ -376,6 +379,12 @@ Bounded sort:
 
 ```text
 physical  topk  k: 10, l2_distance(…) ASC
+```
+
+An `IN` subquery as a semi-join. `EXPLAIN (ANALYZE)` adds `ran=`:
+
+```text
+physical  index-semi-join  outer=owner_id, inner=owners.id, index=~pk
 ```
 
 Set operation:

@@ -61,7 +61,7 @@ SELECT jsonb_build_object('a', 1), to_jsonb(42);
 - A missing key, index, or path gives SQL `NULL`, not an error.
 - A top-level scalar acts as a one-element array for `-> 0`, `?`, and `@>`.
 - `@>` means every part of the right document is in the left one. Array order and
-  repeats do not matter. Below the top level, a scalar does not contain an array.
+  repeats do not matter. Below the top level, an array does not contain a scalar.
 - `?` tests a top-level object key, a top-level array string, or the scalar string.
 - `||` merges two objects, and the right side wins. It concatenates two arrays.
   A scalar operand becomes a one-element array.

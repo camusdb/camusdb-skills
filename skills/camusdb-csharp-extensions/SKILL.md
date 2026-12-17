@@ -1,6 +1,6 @@
 ---
 name: camusdb-csharp-extensions
-description: Writes, reviews, and deploys C# code that runs inside CamusDB. Covers inline functions (CREATE FUNCTION ... LANGUAGE csharp AS $$ ... $$, CREATE OR REPLACE FUNCTION, DROP FUNCTION, CALLED ON NULL INPUT), inline triggers (CREATE TRIGGER ... LANGUAGE csharp, NEW, OLD, Sql.Set), DLL extensions built on CamusDB.Extensions.Abstractions ([CamusFunction], [CamusTableFunction], [CamusAggregate], ICamusTrigger, [CamusProcedure]), CREATE EXTENSION, ALTER EXTENSION, CREATE TRIGGER ... EXTERNAL NAME, CALL, SHOW FUNCTIONS, SHOW TRIGGERS, SHOW EXTENSIONS, and the settings inline_functions_enabled, inline_triggers_enabled, max_inline_definitions_per_user_per_minute, and extension_assemblies. Use it when adding custom SQL functions, triggers, aggregates, or procedures to CamusDB, choosing inline code or a DLL, or fixing CADB08xx errors such as CADB0809, CADB0818, CADB0823, CADB0834, CADB0838, CADB0839, CADB0840, CADB0841, CADB0844, CADB0845, CADB0846, or CADB0848, or CADB0530 from a column that a trigger uses.
+description: Writes, reviews, and deploys C# code inside CamusDB. Covers inline functions (CREATE FUNCTION ... LANGUAGE csharp AS $$ ... $$, CREATE OR REPLACE FUNCTION, DROP FUNCTION, CALLED ON NULL INPUT), inline triggers (CREATE TRIGGER ... LANGUAGE csharp, NEW, OLD, Sql.Set), inline procedures (CREATE PROCEDURE ... LANGUAGE csharp), DLL extensions built on CamusDB.Extensions.Abstractions ([CamusFunction], [CamusTableFunction], [CamusAggregate], ICamusTrigger, [CamusProcedure]), CREATE EXTENSION, ALTER EXTENSION, EXTERNAL NAME, CALL, GRANT EXECUTE, SHOW FUNCTIONS, SHOW PROCEDURES, SHOW TRIGGERS, SHOW EXTENSIONS, and the settings inline_functions_enabled, inline_triggers_enabled, inline_procedures_enabled, and extension_assemblies. Use it when adding custom SQL functions, triggers, aggregates, or procedures, choosing inline code or a DLL, or fixing CADB08xx errors such as CADB0818, CADB0822, CADB0823, CADB0834, CADB0838, CADB0839, CADB0840, CADB0841, CADB0844, CADB0845, CADB0846, CADB0848, CADB0851, or CADB0852.
 ---
 
 # CamusDB C# extensions
@@ -8,8 +8,8 @@ description: Writes, reviews, and deploys C# code that runs inside CamusDB. Cove
 CamusDB runs C# code inside the server process. The code is called from SQL.
 There are two forms:
 
-- **Inline code.** A `CREATE FUNCTION` or `CREATE TRIGGER` statement holds a C#
-  body in dollar quotes. No DLL. The operator turns each feature on. Users with
+- **Inline code.** A `CREATE FUNCTION`, `CREATE TRIGGER`, or `CREATE PROCEDURE`
+  statement holds a C# body in dollar quotes. No DLL. The operator turns each feature on. Users with
   the right privileges then create the objects.
 - **DLL extensions.** A reviewed class library that the operator copies to every
   node and lists in `config.yml`. A superuser installs it in each database with
@@ -31,9 +31,10 @@ Other skills cover nearby topics:
 3. Write the body. Read [references/inline-code.md](references/inline-code.md)
    for the allowed types, the allowed code, and the budgets.
    For a DLL, read [references/dll-extensions.md](references/dll-extensions.md).
-4. In a cluster, run function, trigger, and extension DDL on the database's
-   schema leader. Another node returns `CADB0099` and names the leader.
-5. Check the result with `SHOW FUNCTIONS`, `SHOW TRIGGERS`, or `SHOW EXTENSIONS`.
+4. In a cluster, run function, procedure, trigger, and extension DDL on the
+   database's schema leader. Another node returns `CADB0099` and names the leader.
+5. Check the result with `SHOW FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TRIGGERS`, or
+   `SHOW EXTENSIONS`.
 6. On a `CADB08xx` error, read
    [references/error-codes.md](references/error-codes.md).
 
@@ -45,7 +46,8 @@ Other skills cover nearby topics:
 | Normalization, validation, or audit rows on one table | Inline trigger |
 | A table function (rows from C#) | DLL |
 | A custom aggregate | DLL |
-| A procedure called with `CALL` | DLL |
+| A multi-statement operation behind one `CALL` | Inline procedure |
+| A `CALL` that needs code outside the inline allowlist | DLL |
 | Code outside the inline allowlist (for example, files or networking) | DLL. Unsafe list only, after review. |
 | A function that must read the clock or `Random` | DLL with `IsVolatile = true`. Inline functions refuse them. |
 | No operator access to the nodes | Inline, if the operator enabled it |
@@ -56,24 +58,21 @@ never returns.
 
 ## Enable inline code
 
-Both features are off by default. Each has its own flag:
+All three features are off by default. Each has its own flag:
 
 ```yaml
 inline_functions_enabled: true
 inline_triggers_enabled: true
+inline_procedures_enabled: true
 ```
 
 - Set the same value on every node. The scope is the cluster.
 - Restart each node after a change.
-- A disabled flag blocks only new definitions. Existing functions stay callable.
-  Existing triggers still fire.
-- With the flag off, `CREATE FUNCTION` or `CREATE TRIGGER ... LANGUAGE csharp`
-  fails with `CADB0841`. A server build with no compiler gives the same code.
-- The browser playground has no inline compiler. It cannot load DLLs either.
-
-Configure a process heap hard limit as the memory backstop. The budgets are
-checked between framework calls, so one framework call can finish before a
-limit is found.
+- A disabled flag blocks only new definitions. Existing functions and procedures
+  stay callable. Existing triggers still fire.
+- With the flag off, the `CREATE ... LANGUAGE csharp` statement fails with
+  `CADB0841`. A server build with no compiler gives the same code.
+- The browser playground cannot compile inline code or load DLLs.
 
 ## Inline functions
 
@@ -89,8 +88,7 @@ SHOW CREATE FUNCTION slugify;
 
 - The body is the statements of one C# 12 method. Use the parameter names and
   case of the declaration. Common namespaces, such as LINQ and regex, are imported.
-- Dollar quotes keep the body text as written, with semicolons and quotes. If
-  the body contains `$$`, use a tag: `$body$ ... $body$`.
+- If the body contains `$$`, use a tag: `$body$ ... $body$`.
 - Names are not case-sensitive. There are no overloads and no default arguments.
   A built-in name, or a function of an extension that the node loads (installed
   or not), returns `CADB0842`.
@@ -102,13 +100,9 @@ SHOW CREATE FUNCTION slugify;
   arguments. A body can always return null.
 
 ```sql
-CREATE FUNCTION display_label(s STRING) RETURNS STRING
+CREATE OR REPLACE FUNCTION display_label(s STRING) RETURNS STRING
 CALLED ON NULL INPUT LANGUAGE csharp AS $$
     return s ?? "untitled";
-$$;
-
-CREATE OR REPLACE FUNCTION slugify(s STRING) RETURNS STRING LANGUAGE csharp AS $$
-    return s.Trim().ToLowerInvariant().Replace(' ', '_');
 $$;
 
 ALTER FUNCTION slugify OWNER TO app_owner;
@@ -131,13 +125,10 @@ string comparisons when all nodes must agree. A custom sort comparison, such as
   its stored rows until `REFRESH`.
 - A deterministic column default is computed once, at table creation. A new
   body does not change it.
-- A new body clears cached results that depend on the function.
 
 ### Compilation across nodes
 
-- The schema leader validates the body at `CREATE`. The schema replicates the
-  source and its hash, not a DLL.
-- Each node compiles at first use and caches the result.
+- The schema replicates the source, not a DLL. Each node compiles it at first use.
 - `SHOW FUNCTIONS` lists inline functions only, not DLL members. Its `state`
   column shows the compile state on this node: `not compiled`, `compiled`, or
   `failed:` with a reason. An `unloading` row is old code that a running statement holds.
@@ -145,8 +136,8 @@ string comparisons when all nodes must agree. A custom sort comparison, such as
   `CADB0845`. Upgrade every node before you use an API that a new server build
   allows.
 - Compile rate limit: a user who is not a superuser can run at most
-  `max_inline_definitions_per_user_per_minute` (default `60`) inline function and
-  trigger definitions per minute. The next returns `CADB0848` (HTTP 429). See
+  `max_inline_definitions_per_user_per_minute` (default `60`) inline function,
+  procedure, and trigger definitions per minute. The next returns `CADB0848` (HTTP 429). See
   [references/inline-code.md](references/inline-code.md).
 
 ## Inline triggers
@@ -179,8 +170,9 @@ $$;
   The SQL runs with the owner's privileges, so bind every value with `Set`.
 - Call a database inline function as a C# method. Its NULL rule and budget apply.
 - A trigger may use `DateTime.UtcNow` and `Guid.NewGuid`. A function may not.
-- A trigger can await only `Sql` operations. `Task.Run`, `Task.Delay`, and an
-  `await` inside a lambda or local function are refused.
+- Await each `Sql` operation where you start it. A call with no `await`,
+  `Task.Run`, `Task.Delay`, and an `await` inside a lambda or local function are
+  refused (`CADB0839`).
 - A throw fails the statement with `CADB0818`. A caught nested SQL failure
   still leaves the transaction rollback-only (`CADB0823`).
 
@@ -219,48 +211,73 @@ each node. Dropping or renaming a column that the body names fails with
 column type change is not checked: if the body no longer compiles, writes fail
 with `CADB0845`. Read the details in [references/inline-code.md](references/inline-code.md).
 
+## Inline procedures
+
+```sql
+CREATE PROCEDURE restock(sku STRING, quantity INT64) LANGUAGE csharp AS $$
+    if (sku is null || quantity is not > 0)
+        throw new ArgumentException("A SKU and positive quantity are required");
+
+    await Sql.Set("sku", sku).Set("quantity", quantity)
+        .ExecuteAsync("UPDATE inventory SET stock = stock + @quantity WHERE sku = @sku");
+$$;
+
+CALL restock('A-42', 10);             -- returns the number of changed rows
+GRANT EXECUTE ON PROCEDURE restock TO warehouse_app;
+SHOW PROCEDURES;
+SHOW CREATE PROCEDURE restock;
+DROP PROCEDURE IF EXISTS restock;
+```
+
+- Parameters are nullable C# values. Check them for null in the body.
+- The SQL rules are those of inline triggers: constant text, values through
+  `Sql.Set`, and one `await` per operation.
+- The SQL shares the transaction of the `CALL` and runs with the **owner's**
+  privileges. So a caller can do this one operation without write access to the table.
+- DDL, transaction control, and a nested `CALL` are refused. A throw returns
+  `CADB0822` and rolls back the changes of the call.
+- Procedures and functions share one namespace. There are no overloads.
+  A name in use returns `CADB0851`.
+- `CREATE OR REPLACE PROCEDURE` keeps the owner and the grants.
+
 ## Privileges and ownership
 
 | Action | Needs |
 | --- | --- |
-| `CREATE FUNCTION` | `CREATE` on the database, or superuser. The creator owns it. |
+| `CREATE FUNCTION`, `CREATE PROCEDURE` | `CREATE` on the database, or superuser. The creator owns it. |
 | `CREATE OR REPLACE FUNCTION` | `CREATE` and ownership, or superuser |
 | `DROP FUNCTION`, `ALTER FUNCTION ... OWNER TO` | Ownership, or superuser |
+| `ALTER PROCEDURE ... OWNER TO` another user | Superuser |
 | `SHOW FUNCTIONS`, `SHOW CREATE FUNCTION` | `SELECT` or `CREATE` on the database |
-| A function call | A grant in the database |
+| A function call | A grant in the database, and `EXECUTE`, which `PUBLIC` has by default |
+| `CALL` | `EXECUTE` on the inline procedure or on the extension, ownership, or superuser |
+| `GRANT`, `REVOKE EXECUTE` | Superuser, or the owner of the inline routine |
 | `CREATE TRIGGER` (both forms) | `ALTER` on the table |
 | `DROP TRIGGER` | `ALTER` or superuser. The owner of an inline trigger can also drop it, if the database is still visible to the owner. |
 | `SHOW TRIGGERS`, `SHOW CREATE TRIGGER` | `SELECT` or `ALTER` on the database |
 | `CREATE`, `ALTER`, `DROP EXTENSION` | Superuser |
-| `CALL` | Superuser (no procedure grants yet) |
 | `SHOW EXTENSIONS` | Superuser. Node-local. |
 
-- Every caller also needs database visibility. A function call does not get the
-  owner's privileges. The body cannot run SQL.
-- If a function owner is dropped, only a superuser can change the function.
+- `EXECUTE` is not part of `ALL PRIVILEGES`. A refused call returns `CADB0517`.
+  Before you revoke or grant for `PUBLIC`, read "EXECUTE grants" in
+  [references/inline-code.md](references/inline-code.md).
+- If a function owner is dropped, only a superuser can change the function. If a
+  procedure owner is dropped, `CALL` fails with `CADB0852` until a superuser assigns one.
 - An inline trigger's SQL runs with the **owner's** privileges, not the
   writer's. Grant the owner what that SQL needs. Changes to `NEW` stay part of
   the writer's own write. In that SQL, `current_user()` returns the owner. To
   record the writer, set a column to `current_user()` in the write and copy it from `NEW`.
-- If the trigger owner is dropped, each fire fails with `CADB0846`. A new user
-  with the same name does not get the ownership.
+- If the trigger owner is dropped, each fire fails with `CADB0846`, also when a new
+  user has the same name.
 - A trigger created with authentication off has no owner. After you enable
-  authentication, its nested SQL fails with `CADB0846`, even for a superuser.
-  Recreate it under an owner with the needed grants.
+  authentication, its nested SQL fails with `CADB0846`. Recreate it under an owner.
 - A DLL trigger uses the writer's privileges. For audit tables, read
   [references/dll-extensions.md](references/dll-extensions.md).
-
-```sql
-SHOW TRIGGERS ON posts;               -- omit ON to list all tables
-SHOW CREATE TRIGGER normalize ON posts;
-DROP TRIGGER normalize ON posts;
-```
 
 ## DLL extensions in short
 
 ```sql
-CREATE EXTENSION text_utils;                  -- highest version on this node
-CREATE EXTENSION text_utils VERSION '1.0.0';  -- exact version
+CREATE EXTENSION text_utils VERSION '1.0.0';  -- pin the version in deploy scripts
 SELECT text_utils.greet('ann');
 CREATE TRIGGER audit ON orders AFTER INSERT, UPDATE, DELETE
 EXTERNAL NAME 'MyCompany.Ext.AuditTrigger';
@@ -279,9 +296,7 @@ SHOW EXTENSIONS;
 - The database records the name, version, DLL SHA-256, and a dependency
   hash. A node without that exact build fails statements that use it with
   `CADB0834`. Give each unsafe extension its own folder.
-- Without `VERSION`, `CREATE EXTENSION` picks the highest version loaded on
-  the executing node. Pin the version in deploy scripts.
-- Safe mode is a review guardrail, not a sandbox. Deploy reviewed code only.
+- Safe mode is not a sandbox. Deploy reviewed code only.
 
 Read [references/dll-extensions.md](references/dll-extensions.md) for the
 attributes, signatures, types, deploy steps, and rolling upgrade.
@@ -303,31 +318,26 @@ attributes, signatures, types, deploy steps, and rolling upgrade.
 
 ## Common mistakes
 
-- Creating inline code before the operator sets `inline_functions_enabled` and
-  `inline_triggers_enabled` (one flag each) on every node and restarts (`CADB0841`).
-- Running function, trigger, or extension DDL on a node that is not the schema
-  leader. It fails with `CADB0099`, which names the leader.
+- Creating inline code before the operator sets the flag for that kind of object on
+  every node and restarts (`CADB0841`).
 - An `OID`, `DATE`, or `JSONB` parameter in an inline signature (`CADB0839`).
 - `DateTime.UtcNow`, `Random`, or `Guid.NewGuid` in an inline function. Use a
   trigger, or a volatile DLL function.
 - A regex call with no match timeout, or a deferred LINQ chain kept in a
   local. Both are refused. Call `ToList` or `ToArray`.
-- Building trigger SQL text from row values. It fails with `CADB0839`. Bind
-  values with `Sql.Set`.
 - Dropping the user who owns an inline trigger, or turning on authentication
   after you created inline triggers with it off. Fires then fail with `CADB0846`.
-- A non-superuser script that creates many functions. Past the compile rate
-  limit, it fails with `CADB0848`.
+- A procedure with a superuser owner and `EXECUTE` for `PUBLIC`. Every user then
+  runs its SQL with superuser rights.
 - An HTTP call or an email inside a trigger. A statement retry can repeat it.
-- A long loop in a DLL method. Nothing stops it.
 
 ## References
 
 Read these files in this skill:
 
 - [references/inline-code.md](references/inline-code.md): read before you write
-  an inline function or trigger body. Types, NULL rules, allowed code, trigger
-  body names, trigger SQL text, recompilation, budgets, and settings.
+  an inline body, or grant `EXECUTE`. Types, NULL rules, allowed code, trigger body
+  names, SQL text, procedures, recompilation, budgets, and settings.
 - [references/dll-extensions.md](references/dll-extensions.md): read before you
   build, deploy, install, or upgrade a DLL extension. Attributes, signatures,
   supported values, typed trigger rows, procedures, dependency hash, safe and
@@ -338,7 +348,7 @@ Read these files in this skill:
 Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 
 - `csharp-extensions` (`#inline-functions`, `#compile-rate-limit`,
-  `#inline-triggers`, `#trigger-recompilation-and-ownership`,
+  `#inline-triggers`, `#trigger-recompilation-and-ownership`, `#inline-procedures`,
   `#create-an-extension-project`, `#deploy-extensions`).
 - `configuration` (`#inline-c-functions-and-triggers`), `settings-reference`
   (`#inline-c-functions-and-triggers`, `#statement-timeout`).
@@ -346,4 +356,4 @@ Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 - `error-codes`, `sql-expression-syntax` (dollar quotes), `sql-transactions`
   (`#failed-statements`), `logical-dump-and-reimport`.
 - `joins-and-subqueries` (`#lateral`, table-function arguments),
-  `sql-authentication` (privileges for audit tables).
+  `sql-authentication` (`#routine-execute`).

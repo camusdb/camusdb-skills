@@ -11,6 +11,9 @@ https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes,
 https://camusdb.github.io/docs/sql-indexes#expression-indexes,
 https://camusdb.github.io/docs/joins-and-subqueries,
 https://camusdb.github.io/docs/csharp-extensions,
+https://camusdb.github.io/docs/functions-datetime,
+https://camusdb.github.io/docs/sql-authentication,
+https://camusdb.github.io/docs/schema-editions,
 https://camusdb.github.io/docs/time-travel-reads
 
 Read this file before you upgrade a server that holds data, and when a stored
@@ -33,6 +36,9 @@ upgrade on a branch or a restored copy, and inspect the objects below.
 - CTE bodies in views
 - Column types of correlated aggregates in views
 - Expression indexes
+- Date patterns
+- New reserved words
+- Access to routines and diagnostics
 
 ## Rolling upgrades
 
@@ -42,6 +48,13 @@ float-to-integer rounding. A materialized view keeps its stored rows until
 `REFRESH`, so it keeps old results after the upgrade. Create an expression
 index only after every node supports expression indexes. An older node cannot
 write to one.
+
+Some statements need a new build on every node. Upgrade all nodes before you run
+them. Otherwise they fail with `CADB0856 NodeBuildTooOld`, which names the nodes:
+
+- `BEGIN EDITION`. It also needs an answer from every node.
+- The DDL of an inline C# procedure.
+- `GRANT EXECUTE` or `REVOKE EXECUTE` for `PUBLIC`.
 
 ## Schema statements in a transaction
 
@@ -236,3 +249,29 @@ expression mixes columns of different types under a common result type, such
 as `COALESCE(i, f) / 4` with an integer `i` and a float `f`. Rebuild it with
 `DROP INDEX` and `CREATE INDEX`. Use the `Key` column of `SHOW INDEXES` to get
 the definition. Dump such tables with a `camus-dump` that reads that column.
+
+## Date patterns
+
+The PostgreSQL patterns of `to_char`, `to_timestamp`, and `to_date` have more fields
+now, such as `CC`, `J`, `RM`, `W`, `SSSS`, `AD`, `TZH`, `FX`, and `TM`. An unquoted
+word in a stored pattern can now print a field. Put literal words in double quotes
+inside the pattern: `'"Week" IW'`. Rebuild an expression index that uses an affected
+pattern. The suffixes `TH`, `th`, and `SP` fail with `CADB0400`.
+
+## New reserved words
+
+`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, and
+`LOCALTIMESTAMP` are reserved. A bare `current_date` in an expression calls the clock
+function, also when a column has that name. Use backticks, or qualify the column:
+`events.current_date`.
+
+## Access to routines and diagnostics
+
+With authentication on:
+
+- `MONITOR` reads all node diagnostics. It masks the literals of the SQL of other
+  users. Before you upgrade, check who has `MONITOR`.
+- A caller needs `EXECUTE` on a procedure that the caller does not own. Every user can
+  call a function until you revoke `EXECUTE` from `PUBLIC`.
+- `require_tls_when_auth_enabled` refuses every plaintext request from another host
+  with `CADB0519`, also one with no credentials.

@@ -158,7 +158,7 @@ CLOSE (statement_id)     -> CloseReply
 
 ## Errors
 
-- Unary and server-stream calls return a gRPC status. Trailers carry `camus-error-code` and `camus-error-message`.
+- Unary and server-stream calls return a gRPC status. Trailers carry `camus-error-code` and `camus-error-message`. A rate-limited login can add `camus-retry-after-ms`.
 - Batch operations return `BatchError` inside the stream.
 - Auth: `UNAUTHENTICATED` for a bad or expired token, `PERMISSION_DENIED` for a missing privilege, `RESOURCE_EXHAUSTED` for login rate limits.
 - Bad client input, including SQL syntax errors and `CADB0413` (`StatementTooDeeplyNested`), maps to `INVALID_ARGUMENT`. So does `CADB0564` (too many tables in one statement).

@@ -54,8 +54,8 @@ builder.AddProject<Projects.ApiService>("api")
   odd node count. `nodes: 1` runs in cluster mode with no redundancy.
 - The packages (version 0.19.0) use the image `docker.io/camusdb/camusdb:0.19.0` by default. They
   need Aspire 13.6.5 or later (`Aspire.AppHost.Sdk` 13.6.5 in the AppHost). Aspire 13.6.4 and
-  earlier have known high and critical security advisories, and package versions 0.17.0 and
-  earlier require 13.6.4.
+  earlier have known high and critical security advisories. Package versions 0.16.0 and 0.17.0
+  require 13.6.4, and there is no 0.18 version. Use 0.19.0 or later.
 
 Apply common image or environment settings to every node. Keep them the same on all nodes:
 
@@ -178,14 +178,15 @@ camusdb \
 
 ## A cluster node by hand
 
-Each node needs `--mode=cluster`, a unique name, its Raft host and port, a Raft certificate, the
-partition count, and the Raft address of every other node. List only the other nodes, never the
+Each node needs `--mode=cluster`, a unique name, a unique Raft node id, its Raft host and port, a Raft
+certificate, the partition count, and the Raft address of every other node. List only the other nodes, never the
 node itself. This is the first of three nodes, one per machine:
 
 ```bash
 camusdb \
   --mode=cluster \
   --raft-nodename=camus-1 \
+  --raft-nodeid=1 \
   --raft-host=192.168.1.10 \
   --raft-port=7070 \
   --raft-certificate=/etc/camusdb/node.pfx \
@@ -201,6 +202,7 @@ The same in YAML:
 data_dir: /data/
 mode: cluster
 node_name: camus-1
+raft_node_id: 1
 raft_host: 192.168.1.10
 raft_port: 7070
 raft_certificate: /etc/camusdb/node.pfx
@@ -239,6 +241,7 @@ node_name: camus-node-1
 raft_node_id: 1
 raft_host: 10.0.0.1
 raft_port: 7070
+raft_certificate: /etc/camusdb/node.pfx
 http_port: 5095
 initial_partitions: 3
 peers: []
@@ -251,6 +254,7 @@ node_name: camus-node-2
 raft_node_id: 2
 raft_host: 10.0.0.2
 raft_port: 7070
+raft_certificate: /etc/camusdb/node.pfx
 http_port: 5095
 peers: [10.0.0.1:7070]
 join_existing: true
@@ -263,7 +267,8 @@ join_existing: true
   the route needs a superuser.
 - Do not stay on two voters. If one of them stops, the cluster cannot commit.
 - Give every node the same `http_port`, so you do not need `http_peers`.
-- These YAML files omit TLS. Add `raft_certificate` as in "A cluster node by hand".
+- Each node needs `raft_certificate`. The certificate must name the node's `raft_host`, and the other
+  nodes must trust it. Without it, a new node cannot join.
 
 Read https://camusdb.github.io/docs/growing-a-one-node-cluster for the full steps.
 
@@ -324,7 +329,8 @@ SHOW PARTITIONS;
 - One row per partition, starting with system partition `0`. Columns include `leader`,
   `leader_is_local`, `hosted_locally`, `term`, `commit_index`, `voters`, `learners`, and
   `max_follower_lag`.
-- It needs no current database. With auth on, it needs a superuser.
+- A partition with no known leader shows a NULL `leader`.
+- It needs no current database. With auth on, it needs a superuser or `MONITOR`.
 - `GET /v1/cluster/placement` shows `leaderLocal` for each partition on the node you ask.
 
 ## Stop a cluster node (graceful shutdown)
@@ -362,21 +368,22 @@ Content-Type: application/json
   during the handoff), or `Refused` and `Errored` (the target cannot take it).
 - With auth off, the route is loopback-only. With auth on, it needs a superuser.
 
-## Storage health
+## Node readiness and storage health
 
-`GET /v1/cluster/health` keeps a node with detected storage damage out of service. It answers
-without a credential.
+Use `GET /v1/cluster/health` to decide if a load balancer sends requests to a node. It returns HTTP
+503 when `ready` is false. It answers without a credential.
 
 | Field | Meaning |
 | --- | --- |
 | `initialized` | The node finished cluster initialization. |
-| `ready` | Initialized, a member that is not leaving, and no storage fault. It does not show whether the node's partitions have a majority. A node cut off from most of the cluster can answer `ready: true`. |
+| `ready` | Initialized, a member that is not leaving, and no storage fault. It is false if the system partition, or more than half of the hosted data partitions, has no leader for longer than the detection threshold. |
+| `leaderlessPartitions` | Hosted partitions with no leader after three times the upper election timeout (12 seconds by default). |
 | `commitStalled` | A partition on this node has a replica that cannot catch up. Use it for alerts. |
 | `stalledPartitions` | The partitions with such a replica. |
 | `storageFault`, `partitionStorageFaults` | The fault messages of the store and of hosted partitions. |
 
-- A reported store or partition storage fault makes `ready` false, and the endpoint returns 503.
-  Inspect the body as well as the status.
+- A storage fault or a loss of partition leadership can make `ready` false. Inspect the body to know
+  the cause.
 - The fault messages can include file paths. With auth on, a user who is not a superuser sees
   `ready`, `initialized`, and `commitStalled` only.
 - A read that reports `CADB0837 StorageCorrupted` failed (HTTP 500, gRPC `DATA_LOSS`). It is not

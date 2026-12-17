@@ -8,7 +8,7 @@ existing node before you start another on the same ports.
 
 | Method | Requirements | Choose it when |
 | --- | --- | --- |
-| NuGet tool | .NET 10 SDK to install the tool | You already use .NET and want a global `camusdb` command. |
+| NuGet tool | .NET 10 or 11 SDK to install the tool | You already use .NET and want a global `camusdb` command. |
 | Homebrew | Homebrew on macOS or Linux | You want a native command or background service with its runtime included. |
 | Windows archive | Windows with x64 support | You want to run the server from a terminal with the runtime included. |
 | Docker | A running Docker engine | You want a container with data kept in a named volume. |
@@ -24,8 +24,11 @@ camusdb
   directory. The first lines of the output name the configuration and the data directory.
 - `camusdb init` creates a starter configuration and the default data directory. Edit the file,
   then restart `camusdb`.
-- `init` returns an error when the file exists. `camusdb init --force` overwrites it. Confirm with
-  the user first.
+- `init` returns an error when the file exists. `camusdb init --force` (or `-f`) overwrites it.
+  Confirm with the user first.
+- `camusdb init --help` shows the options and the resolved paths, and creates nothing. An unknown
+  argument exits with status `1` and changes nothing.
+- The tool uses .NET 10 when it is available. It can start on .NET 11.
 - Stop a foreground node with Ctrl+C.
 
 Update: stop the node, update the tool, and start it again.

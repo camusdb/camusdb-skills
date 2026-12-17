@@ -201,7 +201,7 @@ EXPLAIN SELECT id FROM docs ORDER BY l2_distance(embedding, @q) LIMIT 10;
 ```
 
 Look for a `topk` row with detail `k: 10, l2_distance(…) ASC`. A `topk` holds at
-most `offset + limit` rows. Spill to disk is on by default on the server
+most `k` rows, where `k` is `offset + limit`. Spill to disk is on by default on the server
 (`spill_enabled`). The `topk` changes to an external sort only when its rows
 pass `spill_threshold_bytes` (256 MiB).
 

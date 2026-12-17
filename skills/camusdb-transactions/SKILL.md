@@ -77,7 +77,7 @@ Rules:
 | `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` | Default. Read-write. Protects against read skew, phantoms, write skew, and lost updates. |
 | `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY` | A report of several queries. One snapshot, fixed when this statement runs. Takes no lock and blocks no writer. Refuses writes, DDL, `nextval()`, and `setval()` with `CADB0849`. |
 | `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE` | The explicit form of the default mode. |
-| `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` | An explicit opt-out. Read-write only. No read-only variant. |
+| `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` | An explicit opt-out. `READ ONLY` cannot follow it in SQL. A client can start a Read Committed transaction as read-only. |
 
 In a pessimistic Read Committed transaction, each `SELECT` reads its own
 statement snapshot plus the transaction's own writes, and takes no range lock.
@@ -173,8 +173,8 @@ for the refused shapes, autocommit behavior, arbiter rules, and upsert conflicts
 
 Put the whole unit of work in a callback. The helper recognizes retryable
 conflicts, rolls back, and runs the callback again in a fresh transaction. Each
-helper defaults to five attempts in total. All three wait 20 ms before the first
-retry, doubling up to 400 ms, with 25% jitter.
+helper defaults to five attempts in total: at most four retries, after 20, 40, 80,
+and 160 ms, with 25% jitter.
 
 | Driver | Helper | What it does |
 | --- | --- | --- |
@@ -193,9 +193,9 @@ The helpers implement this contract. You normally do not dispatch on the codes:
 | Code | Name | Recovery |
 | --- | --- | --- |
 | `CADB0502` | `TransactionConflict` | The helper replays the callback. |
-| `CADB0504` | `TransactionMustRetry` | The helper replays the callback, with backoff. |
+| `CADB0504` | `TransactionMustRetry` | The helper replays the callback, with backoff. Also a schema change that met an unsettled earlier writer. |
 | `CADB0505` | `TransactionLifetimeExceeded` | The helper replays the callback. Make the transaction shorter. |
-| `CADB0509` | `TransactionFinalizeUnresolved` | The commit or rollback method resends the same finalize on the same transaction. It does not replay the callback. The work may have committed. For an autocommit write, check the outcome before you send it again. |
+| `CADB0509` | `TransactionFinalizeUnresolved` | The commit or rollback method resends the same finalize on the same transaction. It does not replay the callback. The work may have committed. For an autocommit write or schema change, check the outcome before you send it again. |
 | `CADB0503` | `SchemaCatchingUp` | Not in the helpers' set. Retry after the node catches up, or on another node. |
 | `CADB0506` | `TransactionMutationLimitExceeded` | Do not retry. Split the work into smaller transactions. |
 | `CADB0555` | `LockNotAvailable` | Not retried: `FOR UPDATE NOWAIT` asked not to wait. The transaction ended. |

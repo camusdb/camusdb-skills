@@ -2,6 +2,7 @@
 
 Sources: https://camusdb.github.io/docs/web-console,
 https://camusdb.github.io/docs/operator-dashboard,
+https://camusdb.github.io/docs/camusdb-dba,
 https://camusdb.github.io/docs/browser-playground,
 https://camusdb.github.io/docs/workload-utility
 
@@ -75,25 +76,52 @@ or use the host LAN IP. The `127.0.0.1` binding keeps the port reachable only fr
 Open the node HTTP port in a browser: `http://localhost:5095/`. It shows health and what is
 executing. It runs no DML or DDL, but its **Activity** view can stop work.
 
-- Views: Overview, Activity (open transactions and running statements), Slow queries, Metrics,
-  Cluster (membership roster), Databases, Backups, and Settings (node settings and the cluster
-  settings overlay).
+- Views: Overview, Activity (open transactions, running statements, and connections), Slow queries,
+  Top statements (by total time), Indexes (index counters, for this node or the cluster), Metrics,
+  Cluster (members, their resources, and the Raft partitions), Databases, Backups, and Settings (node
+  settings and the cluster settings overlay).
 - **Activity** refreshes this node every 5 seconds. It shows the whole cluster on demand.
-  Superusers see all activity; other users see their own rows.
+  Superusers and users with `MONITOR` see all activity; other users see their own rows.
 - In the detail drawer, **Cancel query** stops a cancellable read and leaves an explicit
   transaction open. **Kill transaction** rolls back the transaction's writes and releases its
   locks. Confirm with the user before a kill. `CADB0568` means the rollback is still pending.
 - The actions are `POST /v1/dashboard/queries/cancel` (`{"queryId": "..."}`) and
-  `POST /v1/dashboard/transactions/kill` (`{"transactionId": "..."}`). They need
-  `application/json` and a same-origin `Origin` (or `Sec-Fetch-Site: same-origin`). For scripts,
+  `POST /v1/dashboard/transactions/kill` (`{"transactionId": "..."}`). These and
+  `POST /v1/dashboard/login` need `application/json` and a same-origin `Origin` or
+  `Sec-Fetch-Site: same-origin`. A reverse proxy must pass the original `Host` header. For scripts,
   use `CANCEL QUERY` and `KILL TRANSACTION` in SQL instead.
 - `dashboard_enabled: false` removes it (404) after a restart. `dashboard_refresh_seconds`
   (default `2`, clamped to 1 to 300) sets the top bar refresh.
 - With auth off, open it from the node with `localhost` or a loopback address. Remote callers and
   requests with another host name get HTTP 403.
 - With auth on, `/` redirects to `/SignIn`. The session cookie is `Secure`, so use HTTPS or loopback.
-- Metrics, Settings, Slow queries, and Cluster need a superuser. Databases applies your grants.
+- Metrics, Slow queries, Top statements, Indexes, Cluster, and the resource tiles of the Overview need
+  a superuser or `MONITOR`. Settings needs a superuser. Databases applies your grants.
 - Values are node-local. Turn on `slow_query_log_enabled` to fill the slow query view.
+
+## CamusDB DBA
+
+`camusdb-dba` samples each configured node, stores a local SQLite history, and flags changes to
+review, such as an unused index or a slower statement. A person decides each production change. It
+needs the .NET 10 SDK. Run it from the https://github.com/camusdb/camusdb-dba repository:
+
+```bash
+dotnet publish src/CamusDB.Dba -c Release -o .local/bin
+cp examples/camusdb-dba.example.json camusdb-dba.json
+export CAMUS_DBA_CONFIG="$PWD/camusdb-dba.json"
+.local/bin/camusdb-dba collect --once
+.local/bin/camusdb-dba findings
+.local/bin/camusdb-dba report --out report.md
+```
+
+- For a local trial, keep the localhost entry of the example and remove the sample production cluster.
+- Turn on statement statistics and the slow query log. A detector with no input is marked as skipped,
+  so check the coverage before you read "no findings" as good news.
+- The project tests against CamusDB 0.20.0 and documents a superuser account when auth is on.
+- The history file can hold SQL with literal values. MCP tool results go to the model provider of the
+  agent. Set `diagnostics.allow_select` to `false` to prevent live diagnostic `SELECT` statements.
+- An index experiment creates a database branch and drops it at the end. Experiments are off by default.
+- For the findings and the follow-up, use the `camusdb-troubleshooting` skill.
 
 ## Browser playground
 
@@ -154,6 +182,9 @@ Common options:
 | `--tables` | `1` | Spread over `workload_accounts_00`, `_01`, ...; same for `init` and `run` |
 | `--payload-bytes` | `256` | Payload size per row |
 | `--no-auto-prepare` | `false` | Adds `MaxAutoPrepare=0` |
+
+`--request-timeout` sets the timeout of each request in seconds. For `run --workload tpch`, it defaults
+to `600`.
 
 Run options (selection):
 
@@ -238,5 +269,6 @@ dotnet run -c Release --project CamusDB.Workload -- cleanup \
 - Artifacts: `manifest.json`, `summary.json`, `summary.md`, `intervals.csv`, `errors.json`,
   `reconciliation.json`, `run-meta.json`, `client-resources.json`. Some workloads add files, such
   as `transfer-ledger.csv`, `token-ledger.csv`, or the `tpch` and `tpcc` files above.
-- The process exits above zero when the run is invalid or reconciliation fails.
+- The process exits above zero when the run is invalid or reconciliation fails. It also writes the
+  artifacts when a check fails.
 - Do not benchmark with `memory_profile: dev`. Compare only runs with matching settings.

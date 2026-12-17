@@ -10,6 +10,7 @@ https://camusdb.github.io/docs/foreign-keys,
 https://camusdb.github.io/docs/check-constraints,
 https://camusdb.github.io/docs/sql-writes,
 https://camusdb.github.io/docs/csharp-extensions,
+https://camusdb.github.io/docs/schema-editions,
 https://camusdb.github.io/docs/settings-reference,
 https://camusdb.github.io/docs/error-codes
 
@@ -48,8 +49,8 @@ its own version. Each stored row keeps the schema version of its write.
 | Tables, columns, indexes, constraints, renames, `TRUNCATE`, `COMMENT ON` | Any node. |
 | View and materialized-view DDL, `REFRESH MATERIALIZED VIEW` | Any node. A follower forwards the change. |
 | `ALTER TABLE ... SET` and `RESET` | Any node. |
+| Sequence DDL | Any node. A follower forwards the change. |
 | Functions, triggers, and extensions | The database's schema leader. Another node returns `CADB0099` and names the leader. |
-| Sequence DDL | The database's schema leader. Another node returns `CADB0504`. |
 
 ### Staged states
 
@@ -115,10 +116,16 @@ its own version. Each stored row keeps the schema version of its write.
   standalone and cluster mode.
 - DDL on another table, `CREATE TABLE` included, runs at once.
 - DDL on the same table waits, then runs.
+- In a cluster, a backfill or a validation can fail with `CADB0504` when an earlier
+  writer did not settle its commit. The error names the nodes that hold those
+  commits. Retry after they settle. In an explicit transaction, retry from `BEGIN`.
+- An autocommit `ADD FOREIGN KEY` fails with `CADB0099` in that case. The constraint
+  is enforced while the job waits to validate it. Let the job resume before you
+  change the constraint again.
 - `DROP DATABASE` waits for every staged change. Create a branch only after
   the source's staged changes finish (`CADB0400` otherwise).
 - With transactional DDL on, autocommit schema statements share the database's
-  DDL lock. They wait while a transaction that changed the schema holds it. See
+  DDL lock on a node. They wait while a transaction that changed the schema holds it. See
   [Locks, limits, and retries](#locks-limits-and-retries).
 
 ### Failure and handover
@@ -144,15 +151,15 @@ its own version. Each stored row keeps the schema version of its write.
 - The leader first waits for every live node to apply a stage.
 - After a bounded delay, a majority is enough to continue.
 - A node needs a valid schema lease to serve statements on a database. The
-  leader can skip an unreachable node after that node's lease expires. This can
-  add up to 15 seconds to a schema change with the default
-  `schema_ack_live_node_lease_ms` of `30000`. `-1` turns off lease-based
+  leader can skip an unreachable node after that node's lease expires. The lease
+  lasts half of `schema_ack_live_node_lease_ms`. With the default of `30000`, this
+  can add up to 15 seconds to a schema change. `-1` turns off lease-based
   skipping: the leader waits for all the configured nodes.
 - A node that cannot renew its lease, or is more than one schema version
   behind, can return `CADB0503 SchemaCatchingUp` for reads and writes on that
   database. Retry later or on another node.
-- A write transaction whose lease is no longer valid at commit fails with
-  `CADB0502`. Retry it from `BEGIN`.
+- The commit of a write transaction fails with `CADB0502` when the node's lease is
+  not valid at commit, or ran out after the first write. Retry it from `BEGIN`.
 - A node that missed a change reloads the schema when a database opens, before
   it returns `CADB0011`, and in a periodic freshness check.
 
@@ -161,7 +168,7 @@ Related settings (see https://camusdb.github.io/docs/settings-reference):
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `schema_ack_wait_timeout_ms` | `30000` | How long a DDL statement waits for the live nodes to acknowledge. Restart, per node. |
-| `schema_ack_live_node_lease_ms` | `30000` | How long after its last contact a node counts as live. `-1` waits for all configured nodes. Restart, per node. |
+| `schema_ack_live_node_lease_ms` | `30000` | How long after its last contact a node counts as live. The schema lease of a node lasts half of it. `-1` waits for all configured nodes. Restart, per node. |
 | `schema_freshness_check_interval_ms` | `10000` | Cluster check that reloads a stale in-memory schema. `0` or below turns it off. |
 | `coordinator_job_sweep_interval_ms` | `10000` | Leader sweep that finishes an interrupted staged change, in standalone and cluster mode. `0` or below turns it off. |
 | `transactional_ddl_enabled` | `true` | Schema changes in an explicit transaction commit and roll back with it. Runtime, cluster-wide. |
@@ -244,9 +251,9 @@ and `GRANT`, always commit on their own.
   ends. Other schema changes in that database wait, also in autocommit. Waiters
   get the lock in arrival order across the cluster. After 30 seconds a waiter
   fails with `CADB0504`. Writes do not wait for this lock.
-- Autocommit DDL shares the same lock. The first schema change of a
-  transaction can fail with `CADB0504` after 30 seconds behind a running
-  autocommit schema change.
+- Autocommit DDL statements that run at the same time on a node hold this lock
+  together. The first schema change of a transaction waits until they finish, and
+  can fail with `CADB0504` after 30 seconds.
 - At commit, queries that open the changed tables wait for the new schema. A
   concurrent write planned against the old schema can fail with `CADB0502`.
   If another schema change commits while the transaction is open, its `COMMIT`
@@ -328,6 +335,8 @@ ALTER TABLE docs REWRITE STORAGE;
   without `NOT NULL`, fill it, then `SET NOT NULL`.
 - `SET NOT NULL` scans existing rows first. The rule is enforced on new writes
   before the scan starts.
+- `SET NOT NULL` names its constraint `{table}_{column}_not_null`. You cannot
+  choose the name.
 - You cannot `DROP NOT NULL` on a primary-key column.
 - `SET STORAGE` affects future writes only. `REWRITE STORAGE` converts existing
   rows, in batches of `large_value_rewrite_batch_rows` (default `200`, at most
@@ -350,15 +359,18 @@ ALTER TABLE docs REWRITE STORAGE;
 ```sql
 ALTER TABLE events ADD COLUMN priority INT64 DEFAULT (1 + 2);
 ALTER TABLE events ADD COLUMN event_id UUID NOT NULL DEFAULT (gen_uuid_v7());
+ALTER TABLE events ADD COLUMN seen_at DATETIME DEFAULT CURRENT_TIMESTAMP;
 ```
 
-- A default is an expression in parentheses. `CREATE TABLE` and `ADD COLUMN`
+- A default is an expression in parentheses. One function call, such as
+  `DEFAULT now()` or `DEFAULT nextval('s')`, needs no outer parentheses. A constant
+  does. `CREATE TABLE` and `ADD COLUMN`
   evaluate a deterministic expression once and store the value.
   `SHOW CREATE TABLE` shows the stored value, such as `DEFAULT(3)`.
 - A zero-argument volatile function, such as `gen_id()` or `now()`, and
   `nextval('sequence_name')` are evaluated for each row.
-- A volatile default must be a zero-argument call. `DEFAULT (random() * 10)`
-  fails with `CADB0400`.
+- A volatile default must be one zero-argument call or one `nextval('name')`.
+  `DEFAULT (random() * 10)` fails with `CADB0400`.
 - A default cannot reference a column or a parameter, or contain a subquery,
   an aggregate, a window function, or a session function such as
   `current_user()`.
@@ -511,7 +523,7 @@ UPDATE orders SET region = "eu" WHERE region IS NULL AND country = "ES" LIMIT 50
 ALTER TABLE orders ALTER COLUMN region SET NOT NULL;
 ```
 
-Write a default in parentheses. A typed literal default also needs them:
+Write a constant default in parentheses. A typed literal default also needs them:
 `DEFAULT (DATE '2026-03-15')`. Run Option B in autocommit batches, or in a
 transaction that stays under the mutation limit.
 
@@ -562,7 +574,10 @@ WHERE c.id = o.customer_id AND c.closed = true AND o.created_at < "2025-01-01";
 
 ### Change a column type
 
-There is no documented `ALTER COLUMN ... TYPE`. Use expand and contract:
+`ALTER COLUMN ... TYPE` works only in a schema edition, where the old and the new
+application run at the same time. See
+[editions-and-aliases.md](editions-and-aliases.md). Without an edition, use expand
+and contract:
 
 1. `ADD COLUMN new_col <type> NULL`.
 2. Backfill in batches under the mutation limit.
@@ -582,6 +597,12 @@ index. Never drop first on a live table.
 An index built before the current float rules holds old keys for `-0` and `NaN`.
 If the float column holds either value, rebuild the index with `DROP INDEX` and
 `CREATE INDEX`. An index on a column that holds neither needs no rebuild.
+
+### Rename a column without downtime
+
+A plain `RENAME COLUMN` breaks each application instance that still uses the old
+name. To run the old and the new application at the same time, put the rename in a
+schema edition. See [editions-and-aliases.md](editions-and-aliases.md).
 
 ## Copy locks
 
@@ -604,7 +625,7 @@ the copy pessimistically, or copy small slices.
 | --- | --- | --- |
 | `CADB0011` | `TableDoesntExist` | Table missing. In a cluster CamusDB reloads a stale schema before returning it. |
 | `CADB0013` | `TableAlreadyExists` | Name taken by a table. |
-| `CADB0099` | `InvalidInternalOperation` | A schema proposal timed out or failed, and the entry may still commit: read the schema before you rerun. Also returned for function, trigger, or extension DDL on a node that is not the schema leader. |
+| `CADB0099` | `InvalidInternalOperation` | A schema proposal timed out or failed, and the entry may still commit: read the schema before you rerun. Also an autocommit `ADD FOREIGN KEY` that waits for an earlier writer to settle: let its job resume. Also returned for function, trigger, or extension DDL on a node that is not the schema leader. |
 | `CADB0301` | `NotNullViolation` | `NULL` in a `NOT NULL` column, including `ADD COLUMN ... NOT NULL` without default and `SET NOT NULL` over existing `NULL`s. |
 | `CADB0303` | `CheckConstraintViolation` | A row violates a `CHECK`, including during `ADD CONSTRAINT`. |
 | `CADB0400` | `InvalidInput` | Invalid DDL shape, invalid default, repeated index key column, invalid index rename, bare `DROP INDEX name`, invalid CTAS projection, branch precondition failure. |
@@ -614,10 +635,11 @@ the copy pessimistically, or copy small slices.
 | `CADB0415` | `InvalidForeignKeyDefinition` | Bad foreign-key target. |
 | `CADB0416` | `ForeignKeyCycle` | Foreign keys would form a cycle across tables. |
 | `CADB0423` | `InvalidIndexExpression` | The expression cannot be an ordered index key. |
-| `CADB0502` | `TransactionConflict` | A pinned schema (table or view) changed, another schema change committed during a DDL transaction, or the schema lease was not valid at commit. Retry from `BEGIN`. |
+| `CADB0502` | `TransactionConflict` | Another session changed a table or a view that the transaction uses, another schema change committed during a DDL transaction, or the schema lease was not valid from the first write to the commit. Retry from `BEGIN`. |
 | `CADB0503` | `SchemaCatchingUp` | This node lags the schema head or cannot renew its schema lease. Retry later or elsewhere. |
-| `CADB0504` | `TransactionMustRetry` | The schema leader moved during the proposal, or a wait for the DDL lock passed 30 seconds. Nothing was committed. Rerun the statement or the transaction. |
-| `CADB0509` | `TransactionFinalizeUnresolved` | `COMMIT` has no final answer yet. Send `COMMIT` again on the same transaction. Do not rerun the work. |
+| `CADB0504` | `TransactionMustRetry` | The schema leader moved during the proposal, a wait for the DDL lock passed 30 seconds, or an earlier writer did not settle its commit. Nothing was committed. Rerun the statement or the transaction. |
+| `CADB0509` | `TransactionFinalizeUnresolved` | `COMMIT` has no final answer yet. Send `COMMIT` again on the same transaction. Do not rerun the work. For an autocommit DDL statement, inspect the schema before you retry. |
 | `CADB0530` | `DependentObjectsExist` | A view, foreign key, `CHECK` constraint, or trigger depends on the target. |
 | `CADB0534` | `ConcurrentSchemaChange` | The definition changed underneath. Nothing applied. Retry against the current definition. |
-| `CADB0538` | `StatementNotAllowedInTransaction` | A statement that needs autocommit ran in `BEGIN`, a schema change touched a second database, or a scanning change ran after other changes to its table. |
+| `CADB0538` | `StatementNotAllowedInTransaction` | A statement that needs autocommit ran in `BEGIN`, a schema change touched a second database, or a scanning change ran after other changes to its table. Also a row write or an unsupported change in an edition block. |
+| `CADB0853` to `CADB0859` | Schema editions | See [editions-and-aliases.md](editions-and-aliases.md#error-codes). `CADB0856` `NodeBuildTooOld` also covers `GRANT EXECUTE` for `PUBLIC` and the DDL of inline procedures. |

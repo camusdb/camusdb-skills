@@ -19,21 +19,20 @@ columns, `ALTER TABLE`, `CREATE INDEX`, sequences) belongs to the
 | `OID` | `'507f1f77bcf86cd799439011'` (24 hex chars), or `str_id('...')` |
 | `UUID` | `'550e8400-e29b-41d4-a716-446655440000'`, or 32 hex digits |
 | `DATE` | `'2026-03-15'`, `DATE '2026-03-15'` |
-| `DATETIME` | `'2026-03-15T12:00:00Z'` (UTC, ISO-8601), `TIMESTAMP '...'`, `DATETIME '...'` |
+| `DATETIME` | `'2026-03-15T12:00:00Z'`, `'2026-03-15 12:00'` (UTC), `TIMESTAMP '...'`, `DATETIME '...'` |
 | `INTERVAL` | `INTERVAL '7 days'`, `INTERVAL 3 HOUR`, `'1 day'::interval`. Expression only; see "Intervals" in [functions.md](functions.md). |
 | `BYTES` | `X'DEADBEEF'` or `x'...'`, an even digit count |
 | `ARRAY(T)` | `ARRAY[1, 2, 3]`, `ARRAY[]`. The elements take one common type, by the `CASE` rule: `ARRAY[1, 2.5]` is `ARRAY(FLOAT64)`. `ARRAY[1, true]` and `ARRAY[1, '2']` fail with `CADB0400`. |
 | `JSONB` | `JSONB '{"a": 1}'`, `'{"a": 1}'::jsonb` |
 
 A cast or a typed literal converts datetime text with an offset to UTC, and
-reads text with no offset, such as `'2026-03-15T12:00:00'`, as UTC. An hour-only
-offset such as `+00` (pg_dump output) fails: write `+00:00` or `Z`. The date
-functions are stricter: they reject a timestamp string with no `Z` or offset,
-such as `'2024-06-15 10:30:00'`.
+reads text with no offset as UTC. It accepts `T` or a space, optional seconds,
+and an hour-only offset such as `+00` (pg_dump output). The date functions are
+stricter when you pass text: they need a date, or `T`, seconds, and a zone. See
+"Datetime text" in [functions.md](functions.md).
 
 A typed literal (`DATE '...'`, `TIMESTAMP '...'`, `DATETIME '...'`) is the same as
-a cast of its text. It gives an expression its type without a target column. Put
-`T` between the date and the time: `TIMESTAMP '2026-03-15 12:00:00'` is refused.
+a cast of its text. It gives an expression its type without a target column.
 In a column default, wrap it in parentheses: `DEFAULT (DATE '2026-03-15')`.
 
 Text in the right form with a field out of range fails with a message that names
@@ -136,9 +135,9 @@ each outer row.
 
 | Position | Supported subqueries |
 | --- | --- |
-| `SELECT` list (no grouping, aggregates, or window functions), `SELECT ... WHERE` | Scalar, `EXISTS`, `IN`/`NOT IN`, quantified. Correlated or uncorrelated. |
+| `SELECT ... WHERE`, and a `SELECT` list with no grouping or aggregates | Scalar, `EXISTS`, `IN`/`NOT IN`, quantified. Correlated or uncorrelated. |
 | `UPDATE ... SET`/`WHERE`, `DELETE ... WHERE` | The same forms. The outer scope is the target row. |
-| `HAVING`, `JOIN ON`, `INSERT ... VALUES`, `ON CONFLICT DO UPDATE` | Uncorrelated forms only. |
+| `HAVING`, `JOIN ON`, `INSERT ... VALUES`, `ON CONFLICT DO UPDATE`, a grouped or aggregate `SELECT` list | Uncorrelated forms only. |
 | `GROUP BY`, `ORDER BY` | Refused with `CADB0400`. |
 
 - The rules also apply inside a `CASE` branch, a function argument, a comparison,
@@ -167,15 +166,16 @@ each outer row.
   `EXISTS (SELECT 1 / 0 FROM posts)` does not divide. Unknown names and known type
   mistakes there still fail. Aggregates, `HAVING`, `OFFSET`, and `LIMIT 0` keep
   their meaning. `LIMIT 0` is false without a read.
-- A correlated `EXISTS` body can use aggregates, `GROUP BY`, `HAVING`, window
-  functions, `OFFSET`, and nested subqueries. It can omit `FROM` and read only
-  outer values. The docs disagree on a correlated `EXISTS` body that reads several
-  sources (a join, a view, a derived table, a set operation). Test such a body
-  before you rely on it, or rewrite it as a join.
-- The docs also disagree on an outer name inside a table-function argument of a
-  correlated subquery, such as `EXISTS (SELECT 1 FROM generate_series(1, t.n) g
-  WHERE g = 2)`. Test it before you rely on it. A column of a source to the left
-  in the same `FROM` works.
+- A correlated `EXISTS` body can be a full query, with joins, aggregates,
+  `HAVING`, window functions, `OFFSET`, and nested subqueries. It can omit `FROM`
+  and read only outer values.
+- A subquery can contain a window call, correlated or not. In a correlated one, the
+  window runs over the rows that the subquery reads for each outer row.
+- An outer name in a table-function argument is not supported:
+  `EXISTS (SELECT 1 FROM generate_series(1, t.n) g WHERE g = 2)`. A column of a
+  source to the left in the same `FROM` works.
+- An eligible `IN`, `NOT IN`, `EXISTS`, or `NOT EXISTS` in `WHERE` can run as a
+  semi-join or an anti-join, also with no index. See `camusdb-query-performance`.
 - A simple one-table `EXISTS` can seek an index on the correlated columns. Other
   bodies run the full query pipeline. A result can be reused for repeated outer
   values within one statement. See `camusdb-query-performance`.
@@ -214,7 +214,8 @@ See https://camusdb.github.io/docs/time-travel-reads.
 in [set-and-window.md](set-and-window.md). `WITH`, `WITH RECURSIVE`, `LATERAL`, and
 `VALUES` sources are in [ctes-and-lateral.md](ctes-and-lateral.md).
 
-`FOR UPDATE` locks each returned row until the transaction ends. `FOR NO KEY UPDATE`
+`FOR UPDATE` locks each returned row until the transaction ends. A normal `SELECT`
+does not wait for these locks, except in a Serializable read-write transaction. `FOR NO KEY UPDATE`
 is a synonym. `FOR SHARE` and `FOR KEY SHARE` fail with `CADB0533`. Isolation rules,
 errors, and restrictions are in the `camusdb-transactions` skill.
 
@@ -399,6 +400,11 @@ CREATE TABLE [IF NOT EXISTS] new_t AS SELECT ... [WITH DATA | WITH NO DATA];
 ```
 
 - Columns match by position.
+- Each copied row costs two mutations, plus one for each secondary index. With the
+  default limit of 20,000, one transaction copies at most 10,000 rows into a table
+  that has only a primary key. A larger copy fails with `CADB0506`: split it.
+- To give values for a `GENERATED ALWAYS` identity column, write
+  `OVERRIDING SYSTEM VALUE` before `VALUES` or the `SELECT`.
 - The source is an ordinary `SELECT`. It can read a plain view, also for CTAS
   `WITH NO DATA`. Reading a view does not make the view writable.
 - The source can use `WITH`, `LATERAL`, and `VALUES` sources:
@@ -564,12 +570,22 @@ SHOW DATABASE;                                 -- current database and its comme
 SHOW BRANCHES FROM db;
 SHOW ANCESTORS FROM branch_db;
 SHOW ORPHAN DATABASES;
+ALTER DATABASE app RENAME TO app_prod WITH (ALIAS = true, DEADLINE = '7 days');
+SHOW DATABASE ALIASES;
+ALTER DATABASE app_prod DROP ALIAS app;
+BEGIN EDITION 'v2';                            -- first schema statement of a transaction
+SHOW EDITIONS;          SHOW EDITION 'v2';
+ALTER DATABASE app COMPLETE EDITION 'v2' [FORCE];
+ALTER DATABASE app ROLLBACK EDITION 'v2';
 ```
 
 - `DROP DATABASE` keeps a recoverable orphan for the retention window.
-  `FORCE` deletes it permanently.
+  `FORCE` deletes it permanently. A drop of a branch is also permanent.
+- An alias keeps an old database name in use after a rename. An edition lets two
+  application versions use different schemas of one database: connect to `app@v2`.
+  Both are in the `camusdb-migrations-and-recovery` skill.
 - A database with live branches cannot be dropped (`CADB0508`).
-- Errors: `CADB0010` unknown database, `CADB0012` name exists,
+- Errors: `CADB0010` unknown database, `CADB0012` name exists or is an alias,
   `CADB0018` reserved name (`_system`, `information_schema`),
   `CADB0510` unknown orphan id.
 - `USE db` is a `camus-cli` shell command, not a server statement.
@@ -583,7 +599,8 @@ SHOW COLUMNS FROM t;    DESCRIBE t;    DESC t;
 SHOW CREATE TABLE t;
 SHOW INDEXES FROM t;    SHOW INDEX FROM t;
 SHOW ORPHAN TABLES;
-SHOW GRANTS;            SHOW GRANTS FOR user_name;
+SHOW GRANTS;            SHOW GRANTS FOR user_name;    SHOW GRANTS FOR PUBLIC;
+SHOW PROCEDURES;        SHOW CREATE PROCEDURE p;
 SHOW STATISTICS FOR t;  ANALYZE t;
 EXPLAIN SELECT ...;     EXPLAIN (ANALYZE) SELECT ...;
 SHOW RANGES FROM TABLE t;
@@ -598,7 +615,9 @@ SHOW RANGES FROM TABLE t;
 - Node-level statements (`SHOW VARIABLES`, `SHOW ENGINE STATS`,
   `SHOW SLOW QUERIES`, `SHOW QUERIES`, `SHOW CONNECTIONS`, `SHOW TRANSACTIONS`,
   `SHOW CLUSTER SETTINGS`, `SHOW PARTITIONS`) need no database. Most accept
-  `LIKE '...'`. They belong to operations work, not application SQL.
+  `LIKE '...'`. They belong to operations work, not application SQL. With
+  authentication on, they need a superuser or `MONITOR`; `SHOW CLUSTER SETTINGS`
+  needs a superuser. See `camusdb-troubleshooting`.
 - `CANCEL QUERY @id` and `KILL TRANSACTION @id` take the id as a bound string
   parameter. Another value type fails with `CADB0400`.
 
@@ -610,7 +629,8 @@ DROP INDEX [IF EXISTS] t.idx;
 ALTER TABLE t DROP INDEX [IF EXISTS] idx;
 ```
 
-The table is required. A bare name fails with `CADB0400`. See the
+The table is required. A bare name fails with `CADB0400`. An index named `~fk_...`
+belongs to a foreign key: use `ALTER TABLE ... DROP CONSTRAINT`. See the
 `camusdb-schema-design` skill.
 
 ## Comments on schema objects
@@ -704,7 +724,7 @@ unused handles.
 | `CADB0401` | `UnknownType` | A known invalid assignment, refused before any row is read. |
 | `CADB0403` | `DuplicateColumn` | A repeated column in `UPDATE ... SET`, an `INSERT` target list, or `ON CONFLICT DO UPDATE`. |
 | `CADB0404` | `UnknownColumn` | Unknown column name. |
-| `CADB0406` | `SqlSyntaxError` | The parser cannot parse the text. Also an unknown character, a non-SQL white space, a second statement in one request, a chain such as `a = b = c`, `COUNT(DISTINCT x)`, or a write inside a CTE. The message gives the line and column. |
+| `CADB0406` | `SqlSyntaxError` | The parser cannot parse the text. Also an unknown character, a non-SQL white space, a second statement in one request, a chain such as `a = b = c`, `COUNT(DISTINCT x)`, or a write inside a CTE. Also a backtick name with characters other than ASCII letters, digits, and underscores. The message gives the line and column. |
 | `CADB0407` | `InvalidAstStmt` | An unknown function, refused before any row is read, also in a grouped query. |
 | `CADB0409` | `InvalidAsOfSystemTime` | A bad `AS OF SYSTEM TIME` value, a historical `SELECT` in an explicit transaction, or the clause on a subquery, a CTE, a set operand, or any subquery of a write. |
 | `CADB0413` | `StatementTooDeeplyNested` | Parse tree deeper than 1,000 levels, more than 64 nested set operations, or a `WITH` clause whose expansion copies more than 250,000 parse nodes. |
@@ -714,7 +734,7 @@ unused handles.
 | `CADB0420` | `IntegerValueOutOfRange` | `INT64` arithmetic, `SUM`, a literal, or a cast past the range. A value outside a declared `SMALLINT` or `INT` range. |
 | `CADB0421` | `FloatValueOutOfRange` | Float overflow or underflow from finite values. |
 | `CADB0422` | `JsonbValueTooLarge` | A built `jsonb` aggregate exceeds 268,435,455 bytes. |
-| `CADB0506` | `TransactionMutationLimitExceeded` | More than 20,000 mutations by default. |
+| `CADB0506` | `TransactionMutationLimitExceeded` | More than 20,000 mutations by default. An inserted row costs 2, plus 1 for each secondary index. |
 | `CADB0511` | `CommentTooLong` | Comment over 65,535 UTF-16 code units. |
 | `CADB0520` | `UnknownPreparedStatement` | Handle expired or unknown on this node. |
 | `CADB0521` | `PreparedStatementLimitExceeded` | Prepared-statement cap or budget reached. |
@@ -727,7 +747,7 @@ unused handles.
 | `CADB0530` | `DependentObjectsExist` | Drop or truncate blocked by a view, a foreign key, or a `CHECK` constraint. |
 | `CADB0531` | `MaterializedViewNotPopulated` | Read of a `WITH NO DATA` materialized view. |
 | `CADB0532` | `RefreshAlreadyInProgress` | A second concurrent refresh. |
-| `CADB0533` | `FeatureNotSupported` | Parsed but unimplemented: `REFRESH ... CONCURRENTLY`, `FULL JOIN`, `FOR SHARE`, a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`, or a grouped select list, or a set-returning function in the select list. `SET col = DEFAULT` for a sequence default. `ON CONFLICT`, `UPSERT`, or a joined write on a view. |
+| `CADB0533` | `FeatureNotSupported` | Parsed but unimplemented: `REFRESH ... CONCURRENTLY`, `FULL JOIN`, `FOR SHARE`, a correlated subquery in `HAVING`, `JOIN ON`, `ON CONFLICT DO UPDATE`, or a grouped select list, or a set-returning function in the select list. `SET col = DEFAULT` for a sequence default. `ON CONFLICT`, `UPSERT`, or a joined write on a view. `CURRENT_TIME`, `LOCALTIME`, or a precision such as `CURRENT_TIMESTAMP(3)`. |
 | `CADB0534` | `ConcurrentSchemaChange` | Lost a schema race. Retryable. |
 | `CADB0537` | `SnapshotPrecedesContentsGeneration` | `AS OF SYSTEM TIME` before the last `TRUNCATE`. |
 | `CADB0538` | `StatementNotAllowedInTransaction` | A schema statement that needs autocommit, sent in an explicit transaction: `TRUNCATE`, `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`. |

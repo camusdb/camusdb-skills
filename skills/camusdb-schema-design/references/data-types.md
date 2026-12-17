@@ -181,8 +181,11 @@ Expressions do not convert strings: `SELECT '5' + 1` fails with `CADB0400`.
 - A `DATETIME` literal can be a bare date: `'2026-03-15'`.
 - Datetime text with an offset, such as `'2026-03-15T07:00:00-05:00'`, is
   converted to UTC. Text with no offset is read as UTC.
-- An hour-only offset such as `+00`, which pg_dump writes, fails. Write
-  `+00:00` or `Z`.
+- `T` or a space separates the date and the time. Seconds are optional. With
+  seconds, the text can have one to seven fractional digits.
+- An offset is `Z`, `+hh`, `+hhmm`, or `+hh:mm`, with either sign. So `+00`, which
+  pg_dump writes, works. These forms apply to casts, comparisons, defaults, and
+  assignments.
 - Text in the right form with a field out of range names the field in the
   error. For example, `DATE '2026-02-30'` reports that February 2026 has 28
   days.
@@ -191,8 +194,8 @@ Expressions do not convert strings: `SELECT '5' + 1` fails with `CADB0400`.
 - A typed literal gives an expression its type without a column:
   `DATE '2026-03-15'`, `TIMESTAMP '2026-03-15T12:00:00Z'`, or
   `DATETIME '2026-03-15T12:00:00Z'`. Each equals a `CAST` of its text.
-- Put a `T` between the date and the time. A space, as in
-  `TIMESTAMP '2026-03-15 12:00:00'`, is rejected.
+- A date function such as `date_trunc` is stricter when you pass text. Pass a typed
+  literal: `date_trunc('day', TIMESTAMP '2026-03-15 12:00')`.
 - Wrap a typed literal in parentheses for a default:
   `DEFAULT (DATE '2026-03-15')`.
 
@@ -415,7 +418,7 @@ GIN index rules are in [ddl-syntax.md](ddl-syntax.md#gin-indexes).
 | `OID` | A quoted 24-character hex string | `'507f1f77bcf86cd799439011'` |
 | `UUID` | A quoted UUID, with hyphens or 32 hex digits | `'550e8400-e29b-41d4-a716-446655440000'` |
 | `DATE` | A quoted `yyyy-MM-dd`, or a typed literal | `'2026-03-15'`, `DATE '2026-03-15'` |
-| `DATETIME` | A quoted ISO-8601 string with `Z` or an offset, or a typed literal | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15T12:00:00Z'` |
+| `DATETIME` | A quoted date or timestamp, or a typed literal | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15T12:00:00Z'` |
 | `INTERVAL` (expressions only) | `INTERVAL '...'` | `INTERVAL '7 days'` |
 | `BYTES` | Hex in `X'...'` (even digit count) | `X'DEADBEEF'` |
 | `ARRAY(T)` | `ARRAY[...]` | `ARRAY[1, 2, 3]` |
@@ -447,12 +450,14 @@ https://camusdb.github.io/docs/sql-writes#defaults.
 | `DEFAULT (gen_uuid_v7())` | `UUID`, `GUID` | Time-ordered UUID per row. |
 | `DEFAULT (random())` | `FLOAT64` | Random number per row. |
 | `DEFAULT (nextval('seq'))` | `INT64` or a narrower integer | Next sequence value. A value outside the column range fails with `CADB0420`. |
-| `DEFAULT (now())` | `DATETIME` | Transaction start time. All rows of one transaction get the same value. |
+| `DEFAULT (now())`, `DEFAULT now()`, `DEFAULT CURRENT_TIMESTAMP` | `DATETIME` | Transaction start time. All rows of one transaction get the same value. |
 | `DEFAULT (clock_timestamp())` | `DATETIME` | Time of the insert. |
 | `DEFAULT (DATE '2026-03-15')` | `DATE`, `DATETIME` | A typed literal. The parentheses are required. |
 
-- A volatile default must be one zero-argument call, and the call must be the
-  whole default. `DEFAULT (random() * 10)` and `DEFAULT (round(random()))` fail
+- One function call can omit the outer parentheses. A constant and any other
+  expression need them.
+- A volatile default must be one zero-argument call or one `nextval('name')`, and
+  the call must be the whole default. `DEFAULT (random() * 10)` and `DEFAULT (round(random()))` fail
   with `CADB0400`.
 - A default cannot read a column or a parameter, and cannot hold a subquery,
   an aggregate, or a window function. Session functions such as
@@ -484,5 +489,8 @@ timestamp bytes blob uuid guid array
 Only the exact word is reserved. `dates`, `internal`, and `blob_store` are
 valid names.
 
-Other reserved words also need backticks as names: `COMMENT`, `USING`, and
-`LATERAL`. For example, write `` `using` `` for a column named `using`.
+`JSON`, `JSONB`, and `INTERVAL` are not reserved.
+
+Other reserved words also need backticks as names: `COMMENT`, `USING`, `LATERAL`,
+`CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, and
+`LOCALTIMESTAMP`. For example, write `` `using` `` for a column named `using`.

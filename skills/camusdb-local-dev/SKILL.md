@@ -53,7 +53,7 @@ Follow these steps in order. Skip the optional ones the user does not need.
 Choose one method. Each starts a standalone node with REST on port `5095` and gRPC on `5096`.
 
 ```bash
-dotnet tool install --global CamusDB.Server && camusdb    # NuGet tool; needs the .NET 10 SDK
+dotnet tool install --global CamusDB.Server && camusdb    # NuGet tool; needs the .NET 10 or 11 SDK
 brew install camusdb/tap/camusdb && camusdb               # macOS or Linux; runtime included
 brew services start camusdb                                # Homebrew background service
 docker run --rm -p 5095:5095 -p 5096:5096 -v camus-data:/data --name camusdb camusdb/camusdb:latest
@@ -64,7 +64,7 @@ curl --fail http://localhost:5095/health                   # check the node
 - `/health` answers before the storage is ready. Retry the first statement for a few seconds.
 - With no configuration file, `camusdb` uses built-in defaults. `camusdb init` writes a starter
   `~/.camusdb/config.yml` (Windows: `%APPDATA%\camusdb\config.yml`). It refuses to overwrite a
-  file; `camusdb init --force` does, so ask first.
+  file; `camusdb init --force` does, so ask first. `camusdb init --help` shows the paths it uses.
 - The Homebrew service has its own configuration and data under `$(brew --prefix)/var/camusdb`.
   It does not read the foreground command's user configuration.
 - `CAMUS_HOME` relocates the user configuration and the default data directory.
@@ -217,6 +217,7 @@ SHOW GRANTS FOR app;
 - Startup fails with an empty user catalog and no bootstrap values.
 - Do not create users while auth is off. They make the catalog non-empty, so the bootstrap is
   skipped and no user is a superuser. To recover, see `references/configuration.md`.
+- For a read-only operator account, use `GRANT MONITOR ON *.* TO ops;`, not a superuser.
 - A node with auth on and at least one peer also needs `raft_mutual_tls_enabled: true` and
   `raft_peer_ca`. Otherwise it refuses to start. A one-node setup does not need them.
 - Plaintext requests from another host are refused (`CADB0519`). Loopback is exempt.
@@ -227,7 +228,7 @@ SHOW GRANTS FOR app;
 | --- | --- | --- |
 | `CADB0516` | Not authenticated: missing, wrong, expired, or revoked credentials | Log in again or fix the credentials |
 | `CADB0517` | Authenticated, but a privilege is missing on a touched table | `GRANT` the privilege, including joined tables |
-| `CADB0518` | Login rate limit, or the limit on concurrent password verifications | Wait, then retry |
+| `CADB0518` | Login rate limit, or the limit on concurrent password verifications | Wait for the `Retry-After` time if the reply has one. Otherwise retry after a short random delay |
 | `CADB0519` | Plaintext request from another host while TLS is required | Use `https://`, or connect from loopback |
 
 Read `references/configuration.md` for the Docker and TLS details of auth.
@@ -263,7 +264,7 @@ Register it in the client. This block is the generic form (Claude Code reads it 
 - With auth on, add `CAMUS_MCP_USER` and `CAMUS_MCP_PASSWORD`, and grant only `SELECT` for a read-only agent.
 - `select_query` accepts `SELECT`, `SHOW`, `DESCRIBE`, and `WITH` reads. It rejects writes and
   row-locking reads such as `FOR UPDATE`. `create_database`, `create_table`, and `insert_rows` write.
-- Each tool call runs in autocommit mode. Diagnostic tools mostly need a superuser with auth on.
+- Each tool call runs in autocommit mode. Most diagnostic tools need a superuser or `MONITOR` with auth on.
 
 Read `references/mcp-server.md` for Codex and Cursor setup, all variables, and the tool list.
 
@@ -303,6 +304,8 @@ from the engine source tree. Read `references/tools.md` for its verbs and flags.
   `camusdb-webconsole --endpoint http://localhost:5095` (opens `http://127.0.0.1:5164`). A Docker image also exists.
 - Operator dashboard: open `http://localhost:5095/` in a browser. It runs no DML or DDL, but its
   Activity view can cancel a query or kill a transaction. Confirm with the user before a kill.
+- CamusDB DBA (`camusdb-dba`): samples the nodes, stores a history, and reports findings such as an
+  unused index or a slower statement. Use it for a long-lived environment.
 - Browser playground: real engine in WebAssembly, in memory. Queries use the `playground` database.
   It has no `USE` and no spill to disk.
 
@@ -333,11 +336,11 @@ Read `references/tools.md` for details and limits.
 - `references/configuration.md`: discovery, precedence, key defaults, flags, storage backends, request limits, statement timeout, spill to disk, `SHOW VARIABLES` output, runtime settings, auth environment, privileges, validation errors. Read before editing `config.yml` or running `SET CLUSTER SETTING`.
 - `references/mcp-server.md`: MCP build, environment variables, Claude Code / Codex / Cursor config, tools, guard rules. Read before wiring an agent.
 - `references/local-cluster.md`: when to use cluster mode, Aspire cluster, compose cluster ports, manual cluster flags, cluster sizing, growing a one-node cluster, `SHOW PARTITIONS`, graceful shutdown, storage health, manual range split, leadership transfer, Caraxes. Read before running more than one node.
-- `references/tools.md`: Web Console, operator dashboard (including cancel and kill), browser playground, workload utility (`tpcc`, `tpch`). Read before using any of them.
+- `references/tools.md`: Web Console, operator dashboard (including cancel and kill), CamusDB DBA, browser playground, workload utility (`tpcc`, `tpch`). Read before using any of them.
 
 Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 
 - Setup: `intro`, `server-installation`, `camus-cli`, `testcontainers`, `aspire`, `kubernetes-operator`
 - Configuration: `configuration`, `settings-reference`, `show-variables`, `runtime-cluster-settings`, `spill-to-disk`, `sql-authentication`
 - Clusters: `cluster`, `growing-a-one-node-cluster`, `key-range-sharding`, `sql-inspection#raft-partitions`, `caraxes`
-- Tools: `mcp-server`, `database-branching`, `workload-utility`, `web-console`, `operator-dashboard`, `browser-playground`
+- Tools: `mcp-server`, `database-branching`, `workload-utility`, `web-console`, `operator-dashboard`, `browser-playground`, `camusdb-dba`

@@ -24,7 +24,8 @@ CREATE DATABASE IF NOT EXISTS feature_checkout BRANCH FROM prod;
 Preconditions:
 
 - The source must exist (`CADB0010` otherwise).
-- The target name must be free, unless you use `IF NOT EXISTS` (`CADB0012`).
+- The target name must be free, unless you use `IF NOT EXISTS` (`CADB0012`). A
+  database alias also holds its name.
 - The source must have no schema change in flight (`CADB0400`).
 - The source must have no foreign key still being added (refused).
 
@@ -184,8 +185,7 @@ Kahuna metrics to watch:
 ## Limits
 
 Branches do not support: merging back into the parent, transactions across two
-branches, automatic compaction or rebase, re-parenting after a parent drop, or a
-hard depth limit.
+branches, and automatic compaction or rebase.
 
 A `camus-dump` of a branch exports the full merged view. The reimport is an
 independent database, not a branch.

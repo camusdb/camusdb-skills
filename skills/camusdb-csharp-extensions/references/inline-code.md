@@ -1,8 +1,9 @@
 # Inline C# code reference
 
 Read this file before you write the body of an inline function
-(`CREATE FUNCTION ... LANGUAGE csharp`) or an inline trigger
-(`CREATE TRIGGER ... LANGUAGE csharp`).
+(`CREATE FUNCTION ... LANGUAGE csharp`), an inline trigger
+(`CREATE TRIGGER ... LANGUAGE csharp`), or an inline procedure
+(`CREATE PROCEDURE ... LANGUAGE csharp`). Read it also before you grant `EXECUTE`.
 
 ## Syntax
 
@@ -23,6 +24,15 @@ CREATE TRIGGER name ON table {BEFORE | AFTER} event [, event ...]
 SHOW TRIGGERS [ON table];
 SHOW CREATE TRIGGER name ON table;
 DROP TRIGGER name ON table;
+
+CREATE [OR REPLACE] PROCEDURE name(param TYPE [, ...])
+  LANGUAGE csharp AS $$ ...C# statements... $$;
+
+CALL name(expr [, ...]);
+ALTER PROCEDURE name OWNER TO user_name;
+DROP PROCEDURE [IF EXISTS] name;
+SHOW PROCEDURES;
+SHOW CREATE PROCEDURE name;
 ```
 
 - Dollar quotes: `$$ ... $$` or `$tag$ ... $tag$`. Use a tag when the body
@@ -39,7 +49,8 @@ DROP TRIGGER name ON table;
 - A function name cannot be a built-in name, or the name of a function of an
   extension that the node loads, even if the database does not install it.
   A name in use returns `CADB0842`.
-- A call needs a grant in the database.
+- A function call needs a grant in the database, and `EXECUTE`. `PUBLIC` has
+  `EXECUTE` on functions by default.
 
 ## Types
 
@@ -72,6 +83,8 @@ The body can always return `null`. That gives SQL NULL.
 
 ## Allowed code
 
+The rules for triggers apply to the SQL of procedures too.
+
 Allowed in functions and triggers:
 
 - Local variables, loops, local functions, lambdas, pattern matching,
@@ -97,10 +110,11 @@ Refused in functions only:
 Refused in triggers only:
 
 - An `await` on anything other than a `Sql` operation.
+- A `Sql` operation with no `await`. Await each one where you start it.
 - `Task.Run`, `Task.Delay`, and an `await` inside a lambda or local function.
 - SQL text in `Sql.ExecuteAsync` or `Sql.QueryAsync` that is not a
   compile-time constant, and these methods taken as delegates. See "SQL text
-  in a trigger".
+  in a trigger or procedure".
 
 Triggers may use `DateTime.UtcNow` and `Guid.NewGuid`.
 
@@ -135,7 +149,7 @@ Row rules:
 - `OLD` is read-only. A change to `NEW` in an `AFTER` trigger returns `CADB0818`
   when the trigger fires.
 
-## SQL text in a trigger
+## SQL text in a trigger or procedure
 
 The SQL text for `Sql.ExecuteAsync` or `Sql.QueryAsync` must be a compile-time
 constant: a literal, or literals joined with `+`. Pass values with `Sql.Set`.
@@ -148,11 +162,73 @@ await Sql.Set("note", NEW!.note)
 - SQL text built from row values fails with `CADB0839`.
 - Taking `ExecuteAsync` or `QueryAsync` as a delegate also fails with
   `CADB0839`.
-- The SQL runs with the trigger owner's privileges. Text joined from untrusted
-  values would expose those rights.
+- The SQL runs with the owner's privileges. Text joined from untrusted values
+  would expose those rights.
+- The SQL shares the transaction of the statement that fired the trigger or called
+  the procedure. It also uses the schema edition of that transaction.
+- The settings `max_buffered_result_rows` and `max_buffered_result_bytes` apply to
+  nested queries.
+- If the body catches the error of a nested SQL statement and returns, the outer
+  statement returns `CADB0823`.
 - In this SQL, `current_user()` returns the owner, not the writer. To record the
   writer in an audit row, the writer's statement sets a column to
   `current_user()`, and the trigger copies it from `NEW`.
+
+## Inline procedures
+
+- `CREATE PROCEDURE` needs `inline_procedures_enabled: true` and the `CREATE`
+  privilege on the database.
+- Parameters are nullable C# values. Check each one for null.
+- DDL, transaction control, and a nested `CALL` are refused.
+- `CALL` returns the number of changed rows and no result set. Send it with the
+  non-query API of your client. You cannot prepare it.
+- An exception in the body returns `CADB0822`.
+- Procedures and functions share one namespace, with no overloads. A name in use
+  returns `CADB0851`.
+- A replacement keeps the owner and the grants. Only a superuser can transfer a
+  procedure to another user.
+- With authentication on, the SQL runs with the current privileges of the owner. If
+  the owner was dropped, `CALL` returns `CADB0852` until a superuser assigns a new
+  owner with `ALTER PROCEDURE name OWNER TO user`.
+- Procedures share the compile rate limit and the runtime budgets of inline functions.
+
+In a cluster:
+
+- During a rolling upgrade, `CREATE`, `DROP`, and `ALTER PROCEDURE` return
+  `CADB0856` if a node that responds has a build that cannot apply the change. The
+  error names the nodes. In an explicit transaction, `COMMIT` does the check again.
+- The check skips a node that does not answer in two seconds.
+- A successful change waits until all live nodes apply it. If a node takes too long,
+  the statement returns a timeout, but the change is committed. Check the definition
+  with `SHOW CREATE PROCEDURE` before you retry.
+
+## EXECUTE grants
+
+```sql
+GRANT EXECUTE ON PROCEDURE app.restock TO warehouse_app;
+GRANT EXECUTE ON EXTENSION geo TO myapp;      -- all functions and procedures of it
+REVOKE EXECUTE ON FUNCTION slugify FROM PUBLIC;
+SHOW GRANTS FOR PUBLIC;
+```
+
+| Routine | Who can call it by default |
+| --- | --- |
+| Inline function, extension function | `PUBLIC` (all users) |
+| Inline procedure | The owner and superusers |
+| Extension procedure | Superusers |
+
+- A superuser can grant `EXECUTE`. The owner of an inline routine can too.
+- A name with no database refers to the current database. Built-in functions need no
+  grant.
+- A refused call returns `CADB0517`. `ALL PRIVILEGES` does not include `EXECUTE`.
+- `CREATE OR REPLACE` keeps the grants. A drop and a new create go back to the
+  defaults.
+- A change for `PUBLIC` is transactional DDL. In a cluster, upgrade all nodes first.
+  An older live node makes it fail with `CADB0856`.
+- A revoke can return a warning with the objects that still use the function. Column
+  defaults, `CHECK` constraints, and triggers can still call it.
+- `EXECUTE` for `PUBLIC` on a procedure that a superuser owns returns a warning. Its
+  SQL runs with the owner's privileges. Ask the user first.
 
 ## Trigger recompilation and ownership
 
@@ -176,7 +252,7 @@ await Sql.Set("note", NEW!.note)
 
 ## Budgets
 
-Each function call and each trigger fire runs under these budgets:
+Each function call, procedure call, and trigger fire runs under these budgets:
 
 | Limit | Default | Setting |
 | --- | --- | --- |
@@ -203,15 +279,14 @@ Each function call and each trigger fire runs under these budgets:
 
 ## Compile rate limit
 
-Each `CREATE [OR REPLACE] FUNCTION` and each `CREATE TRIGGER ... LANGUAGE csharp`
-compiles C# on the node. `max_inline_definitions_per_user_per_minute` (default
+Each inline function, procedure, and trigger definition compiles C# on the node. `max_inline_definitions_per_user_per_minute` (default
 `60`) limits how many of these statements one user can run in a minute. The
 next one returns `CADB0848` (HTTP 429), and the message says when to retry.
 
 - A user can run that many at once, then one statement each `60 / value` seconds.
 - A statement counts when it reaches the compiler, also if the body does not
   compile. A statement that fails earlier, for example for a missing privilege,
-  does not count. Functions and triggers share one count.
+  does not count. Functions, procedures, and triggers share one count.
 - The limit does not apply to superusers, or to any user when authentication is off.
 - Each node counts separately. A change of schema leader starts a new count.
 - It is a runtime cluster setting. `0` or less turns it off.
@@ -226,6 +301,7 @@ All keys need a restart, except `max_inline_definitions_per_user_per_minute`.
 | --- | --- | --- | --- |
 | `inline_functions_enabled` | `false` | cluster | Accept `CREATE FUNCTION`. Existing functions still run when off. |
 | `inline_triggers_enabled` | `false` | cluster | Accept `CREATE TRIGGER ... LANGUAGE csharp`. Existing triggers still fire when off. |
+| `inline_procedures_enabled` | `false` | cluster | Accept `CREATE PROCEDURE`. Existing procedures stay callable when off. |
 | `inline_function_call_timeout_ms` | `1000` | cluster | Excludes nested trigger SQL. Zero or less turns it off. |
 | `inline_function_allocation_limit_bytes` | `16777216` | cluster | Excludes nested SQL. Zero or less turns it off. |
 | `inline_function_array_limit` | `1048576` | cluster | Zero or less turns it off. Other allocations still use the memory budget. |

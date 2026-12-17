@@ -33,12 +33,16 @@ error code. Each playbook lists checks in order, then fixes.
 26. Schema change in a transaction refused or waiting (`CADB0538`, `CADB0504`)
 27. Write refused in a read-only transaction (`CADB0849`)
 28. A user keeps access after `REVOKE`
+29. Login refused with `CADB0518`
+30. Schema change refused with `CADB0856`
+31. Requests fail with `CADB0853` or `CADB0858` during a migration
 
 ## 1. Conflict storm (`CADB0502`)
 
 Checks:
 
-1. Read the error message. It samples the contended keys and names the table.
+1. Read the error message. It samples the contended keys and names the table, or it
+   names the index and the bounds of a locked range.
 2. Look for one row that every transaction updates: a counter, a balance, a
    configuration row.
 3. `SHOW QUERIES` for long-running writers on the same table.
@@ -72,8 +76,8 @@ Fixes:
   `SERIALIZABLE READ ONLY` transaction or an `AS OF SYSTEM TIME` read.
 - Express read-modify-write as one `UPDATE ... SET x = x + 1`.
 - Make sure the client replays from `BEGIN` with jittered backoff. The driver
-  helpers make five attempts: 20 ms before the first retry, doubling up to
-  400 ms, with 25% jitter. Older .NET and Python helpers (before
+  helpers make five attempts, with delays of 20, 40, 80, and 160 ms and 25%
+  jitter. Older .NET and Python helpers (before
   `CamusDB.Client` 0.19.10 and `camusdb-py` 0.2.6) start at 40 ms.
 - See the `camusdb-transactions` skill for retry code.
 
@@ -90,7 +94,7 @@ Fixes:
 | The message names the budget that ran out and the key counts | `replication_wait_deadline_ms` (default `5000`) means a key still replicating or settling, not a held lock. |
 | A read fails after about 5 s (scan page) or 16 s (point read) | The read waited for a commit in progress. |
 | A schema statement fails after 30 s | It waited for the database's DDL lock. See playbook 26. |
-| Sequence DDL fails on one node only | Sequence DDL must go to the database's schema leader. |
+| An index build or a constraint validation fails, and the message names nodes | An earlier writer on those nodes did not settle its commit. Retry after it settles. |
 
 Fixes:
 
@@ -125,7 +129,8 @@ Fixes:
 - `CADB0568` means the rollback hasn't ended yet: send the same kill again.
   `CADB0567` means the owner node didn't answer: send it again. `CADB0501`
   means the transaction's own commit or rollback won. `CADB0569` means the
-  rollback failed: the locks free when the transaction's session expires.
+  rollback failed: the locks free when the coordinator session ends, after its lease
+  expires.
 - Fix the client so it always commits or rolls back, including on errors.
 - Never wait for user input inside a transaction.
 - Lower `transaction_idle_timeout_ms` if abandoned transactions are common.
@@ -308,7 +313,11 @@ Fix: turn spill on, or review the build limits.
   transaction is gone. Replay from `BEGIN`.
 - A partition that cannot reach a majority of its members stops all commits.
   It does not accept a change that could conflict with another copy. Restore
-  enough healthy members, then retry.
+  enough healthy members, then retry. With a replication factor, only the partitions
+  that lost a majority of their replicas stop.
+- `GET /v1/cluster/health` lists `leaderlessPartitions`. A node returns HTTP 503 when
+  the system partition, or more than half of its hosted data partitions, have no leader
+  for 12 seconds (the default).
 - A cluster node that stops normally (`Ctrl+C`, `SIGTERM`) hands its partition
   leadership to other nodes first, within 8 seconds, so a rolling restart has
   short pauses. The log shows `Handed off leadership of ...`. `kill -9` skips
@@ -547,7 +556,8 @@ gives up leadership and does not campaign.
 Checks:
 
 1. `GET /v1/cluster/health` on each node. A storage fault makes `ready` false
-   and returns HTTP 503. Read `storageFault` and `partitionStorageFaults` in the
+   and returns HTTP 503. HTTP 503 with `leaderlessPartitions` and no fault is a
+   different problem: see playbook 11. Read `storageFault` and `partitionStorageFaults` in the
    body. With authentication on, only a superuser sees these details.
    `commitStalled` with `stalledPartitions` marks a replica that can't catch
    up through backfill or a snapshot.
@@ -692,7 +702,8 @@ Checks:
    (`SELECT ... FOR UPDATE`, Serializable locking reads).
 3. A schema change that fails with `CADB0504` after 30 seconds waited for the
    database's DDL lock. The first schema change of a transaction holds it until
-   the transaction ends. Autocommit DDL shares it. Run
+   the transaction ends. Autocommit schema statements on one node hold the lock
+   together, and the first schema change of a transaction waits until they end. Run
    `SHOW CLUSTER TRANSACTIONS` and look for `holds_ddl_lock = true`.
 4. `COMMIT` fails with `CADB0502` when another schema change committed while
    the transaction was open. A write planned on the old schema can get
@@ -750,6 +761,47 @@ Fixes:
 - Read the warnings of the `REVOKE` result. They name the broader grants.
 - Run `SHOW GRANTS FOR <user>`, then revoke at the scope that holds the grant.
 
+For routines, also check `SHOW GRANTS FOR PUBLIC`. `PUBLIC` has `EXECUTE` on functions
+by default. After a revoke, column defaults, `CHECK` constraints, and triggers can still
+call the function.
+
+## 29. Login refused with `CADB0518`
+
+The code has two causes:
+
+| Cause | How to see it | Action |
+| --- | --- | --- |
+| Rate limit of the account or the source address | HTTP `Retry-After` (seconds), or the gRPC trailer `camus-retry-after-ms` | Wait for that time. |
+| Too many password checks at the same time on the node | No wait time in the response | Retry after a short random delay. The rate counters did not change. |
+
+Find the client that logs in for each request. A client must keep its token and renew it
+before `expiresAtUnixMs`.
+
+## 30. Schema change refused with `CADB0856`
+
+A node runs a build that cannot apply the change. The message names the nodes. The
+statements that can return it:
+
+- `BEGIN EDITION`. A node that does not answer has the same effect.
+- `CREATE`, `DROP`, or `ALTER PROCEDURE` of an inline procedure.
+- `GRANT EXECUTE` or `REVOKE EXECUTE` for `PUBLIC`.
+
+Upgrade or start the nodes in the message, then run the statement again. In an explicit
+transaction, `COMMIT` does the check again.
+
+## 31. Requests fail with `CADB0853` or `CADB0858` during a migration
+
+The application runs while a schema edition changes the schema.
+
+1. Run `SHOW EDITIONS` to see the current edition and the previous one.
+2. Find the edition that the client names. It is the part after `@` in the database
+   name, such as `shop@v2`. No suffix means the previous edition until completion.
+3. `CADB0853`: the client names a retired edition. Change the connection string.
+4. `CADB0858`: the deadline closed the previous edition. Deploy the new application
+   version, or set a new deadline to open it again.
+
+For the full workflow, use the `camusdb-migrations-and-recovery` skill.
+
 ## Docs
 
 - https://camusdb.github.io/docs/query-activity
@@ -777,3 +829,5 @@ Fixes:
 - https://camusdb.github.io/docs/functions-set-returning#row-limit
 - https://camusdb.github.io/docs/views#size-limits
 - https://camusdb.github.io/docs/sql-authentication
+- https://camusdb.github.io/docs/schema-editions
+- https://camusdb.github.io/docs/csharp-extensions

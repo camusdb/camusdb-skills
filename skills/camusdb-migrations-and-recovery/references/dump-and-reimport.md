@@ -44,9 +44,18 @@ Defaults: gRPC on `http://localhost:5096`, database `test`.
 | `-u`, `--user` / `-W`, `--ask-password` | Log in. Prefer `CAMUSDB_PASSWORD` or `-W` over `-p`. |
 | `--access-token` | Use an existing bearer token. |
 
+`camus-dump` reads the password from `CAMUSDB_PASSWORD` and a token from
+`CAMUSDB_ACCESS_TOKEN`. `camus-cli` reads other names: `CAMUS_PASSWORD` and
+`CAMUS_ACCESS_TOKEN`.
+
 Pointing `--protocol rest` at the gRPC port fails with "an HTTP/1.x request was
 sent to an HTTP/2 only endpoint". With authentication on outside loopback, use
 `https://`. The dump user needs the relevant `SHOW` and `SELECT` privileges.
+
+Two checks refuse credentials over `http://` to another host with `CADB0519`: the
+driver and the server. If a VPN protects the link, pass
+`-c "AllowInsecureCredentials=true"`, and turn off `require_tls_when_auth_enabled` on
+the server. Ask the user first.
 
 ## Selecting and shaping output
 

@@ -35,8 +35,9 @@ SELECT * FROM orders o @{cache=hot_orders, ttl=30s};   -- @ form is an alias
 - `ttl=<n>[ms|s|m|h]`. A bare integer is milliseconds. `ttl=0`, overflow, an
   unknown unit, a non-integer or an unknown option fail with `CADB0400`.
 - `strict` validates every hit against live storage.
-- One hint per statement. A second hint is a syntax error (`CADB0406`).
-- The hint applies to the whole `SELECT` result.
+- One hint per `SELECT`. Hints on two table references fail with `CADB0400`.
+- The hint applies to the whole result of the `SELECT` whose `FROM` has it. A hint in a
+  subquery is not used.
 - A hint on a join, or only inside a `WHERE` subquery, is not used. The response
   shows `bypass` with the reason.
 
@@ -64,11 +65,8 @@ schema versions, so post-DDL queries never match old entries.
 `query_result_cache_strict_validation_max_keys` (10,000). Past the bound the
 entry counts as stale. Use `strict` for correctness across nodes, not for speed.
 
-`strict` needs a snapshot timestamp. Only two reads have one: an
-`AS OF SYSTEM TIME` read, and an autocommit read under the Serializable default
-with key-range sharding off. For any other read, a `strict` hint returns live
-rows and stores no entry. A strict entry whose row dependencies pass
-`query_result_cache_max_point_deps` is not stored either.
+`strict` works for each autocommit read, also with key-range sharding on. A strict
+entry whose row dependencies pass `query_result_cache_max_point_deps` is not stored.
 
 ## Cache key
 
@@ -153,6 +151,8 @@ stored.
 - Writes (`UPDATE ... WHERE`, `DELETE ... WHERE`) never read the cache.
 - A cache-eligible query stays local; distributed execution does not split it.
 - A cache-hinted statement gets no SQL routing advice.
+- During a schema-edition migration, a request for the previous edition, or one that
+  names no edition, does not use the cache.
 - The cache is per node, in memory, and lost on restart. A hit on node A says
   nothing about node B.
 - The result cache is separate from the plan cache. The plan cache reuses
@@ -162,8 +162,6 @@ stored.
 
 - Hinting a join or a read through a view. It always bypasses (`join`,
   `derived-source`).
-- Expecting `strict` on every read. Without a snapshot timestamp it stores
-  nothing.
 - Expecting a set operation result in the cache. `UNION`, `INTERSECT` and `EXCEPT`
   results are never stored.
 - Hinting inside an explicit transaction, including `READ ONLY`. It reads live
@@ -174,4 +172,5 @@ stored.
 - Hinting a large result. It exceeds 10,000 rows or 1 MiB and is never stored.
 
 Sources: https://camusdb.github.io/docs/query-result-cache,
+https://camusdb.github.io/docs/schema-editions,
 https://camusdb.github.io/docs/functions-datetime (interval functions)

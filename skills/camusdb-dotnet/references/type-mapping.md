@@ -83,7 +83,8 @@ Source docs: https://camusdb.github.io/docs/dotnet-driver#data-types, https://ca
 - `DATETIME` reads back with `DateTimeKind.Utc`.
 - On the wire both are .NET ticks in UTC.
 - Typed literals give an expression its type: `DATE '2026-03-15'`, `TIMESTAMP '2026-03-15T12:00:00Z'`.
-  Put a `T` between date and time. A space separator is rejected.
+  Put a `T` between date and time. `data-types` says that a space also works, but `functions-datetime` says that it
+  returns `CADB0400`. The `T` form is safe in both cases.
 
 ### INTERVAL
 

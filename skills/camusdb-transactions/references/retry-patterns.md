@@ -103,7 +103,7 @@ The .NET, TypeScript, and Python helpers use one schedule:
 
 ```text
 delay before retry n = min(20 ms * 2^(n - 1), 400 ms), with 25 percent random jitter
-                       (20, 40, 80, 160, then 320 ms)
+                       (20, 40, 80, 160 ms with the default of five attempts)
 default maximum attempts = 5 (the first attempt included)
 ```
 

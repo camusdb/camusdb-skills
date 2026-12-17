@@ -17,7 +17,7 @@ Source docs: https://camusdb.github.io/docs/dotnet-driver, https://camusdb.githu
 - Prepared statements
 - Query result cache
 - Vectors
-- C# extensions
+- C# extensions and inline routines
 - OpenTelemetry
 - Node stats
 - Backups
@@ -30,7 +30,7 @@ Quote a value with `'` or `"` when it contains `;`, `=`, or edge spaces.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Endpoint` | required | Base URL. Comma-separated list makes a pool. |
-| `Database` | required | Database name sent with every request. |
+| `Database` | none | Database name of the requests. Transactions, typed inserts, and statements that use a table need it. `shop@v2` selects a schema edition. See the `camusdb-migrations-and-recovery` skill. |
 | `Timeout` | `10` | Request timeout in seconds. |
 | `Protocol` | `rest` | `rest` or `grpc`. |
 | `HttpVersion` | `1.1` | Highest HTTP version for REST calls: `1.1`, `2`, or `3`. Other values read as `1.1`. |
@@ -110,7 +110,7 @@ CamusConnectionStringBuilder builder = new(
 | --- | --- |
 | `new CamusConnection(CamusConnectionStringBuilder)` | Constructor. |
 | `new CamusConnection()` | No connection string yet. Set `ConnectionString` once before use. |
-| `OpenAsync()` / `Open()` | Opens. Does not contact the server and creates no database. The connection string still needs `Database`, also for a connection that only creates or drops databases. |
+| `OpenAsync()` / `Open()` | Opens. Does not contact the server and creates no database. A connection that only creates or drops databases by name needs no `Database` key. |
 | `ChangeDatabase(string)` | Changes the target database. |
 | `CreateCamusCommand(string sql)` | General SQL command. |
 | `CreateSelectCommand(string sql)` | Query command. |
@@ -236,11 +236,11 @@ Retry codes:
 - `IsRetryable(CamusException)` and `IsRetryable(Exception?)` (walks inner exceptions).
 - `ExecuteAutocommitAsync(Func<CancellationToken, Task>, int maxAttempts = 5, CancellationToken = default)`.
 - `ExecuteAutocommitAsync<T>(Func<CancellationToken, Task<T>>, int maxAttempts = 5, CancellationToken = default)`. Returns the value of the attempt that succeeded.
-- Backoff: 20 ms before the first retry, then 40, 80, 160, and 320 ms, capped at 400 ms, with 25 percent jitter. Before 0.19.10, the first wait was 40 ms.
+- Backoff: 20 ms before the first retry, then 40, 80, and 160 ms, with 25 percent jitter. With more attempts, the delay doubles up to 400 ms. Before 0.19.10, the first wait was 40 ms.
 
 `IsRetryable` returns false for `CADB0509`. In source it also matches the message markers `MustRetry`, `AlreadyLocked`, and `commit returned Aborted`.
 `CommitAsync()` and `RollbackAsync()` re-issue on `CADB0509` up to 10 times, from 50 ms doubling to about 3.2 s. After that, the code reaches you.
-An autocommit statement has no handle to finalize again. If an autocommit write returns `CADB0509`, check whether it was applied before you send it again.
+An autocommit statement has no handle to finalize again. If an autocommit write returns `CADB0509`, check whether it was applied before you send it again. For an autocommit schema statement, inspect the schema first.
 
 `CamusException` derives from `DbException`. Switch on its `Code` property, not on the message.
 The client raises `CADB0001` (`CamusClientErrorCodes.EndpointUnreachable`) when the request never reached a server.
@@ -337,17 +337,17 @@ await using CamusCommand select = connection.CreateSelectCommand(
 - Rank with `l2_distance`, `cosine_distance` (ascending), or `inner_product` (descending), plus `LIMIT`.
 - In EF Core, use `IsVector`. See [ef-core.md](ef-core.md).
 
-## C# extensions
+## C# extensions and inline routines
 
-The server can run C# extension procedures, triggers, and functions. The driver needs no setup.
+The server can run procedures, triggers, and functions from C# extensions or from inline C#. The driver needs no setup.
 
 - Run a procedure with `CALL name(@a, @b)`, or set `CommandType.StoredProcedure` with the name as `CommandText`.
 - `ExecuteNonQueryAsync()` returns the rows that the procedure's SQL changed. A procedure returns no result set.
 - A procedure name must be a plain identifier. Any other text throws `InvalidOperationException`.
-- `CALL` is not prepared. It needs a superuser in this server version.
+- `CALL` is not prepared. With authentication on, the account needs `EXECUTE` on the procedure. Otherwise it returns `CADB0517`.
 - `CREATE TRIGGER` and `DROP TRIGGER` go to the DDL endpoint.
 - Extension errors use `CADB08xx` codes. A conflict can replay a statement, so a trigger or a procedure can run more than once.
-- Inline C# functions (`CREATE FUNCTION ... LANGUAGE csharp`) are called like built-in functions in SQL. Use the `camusdb-csharp-extensions` skill to write them.
+- Inline C# functions (`CREATE FUNCTION ... LANGUAGE csharp`) are called like built-in functions in SQL. Inline procedures (`CREATE PROCEDURE ... LANGUAGE csharp`) run with `CALL`. Use the `camusdb-csharp-extensions` skill to write them.
 
 ## OpenTelemetry
 

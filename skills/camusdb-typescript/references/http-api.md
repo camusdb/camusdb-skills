@@ -26,7 +26,10 @@ Source docs: https://camusdb.github.io/docs/http-api, https://camusdb.github.io/
 ## Basics
 
 - Every request and response property uses camel case.
-- SQL, transaction, and row endpoints use `POST` with `Content-Type: application/json`.
+- SQL, transaction, and row endpoints use `POST`. A request with a body needs `Content-Type: application/json`.
+  Another media type returns HTTP 415.
+- With authentication off, a write from a browser must come from the node's origin, and a local read must address
+  `localhost` or a loopback address. `/ping` and `/health` stay available.
 - Every endpoint that reads a JSON body returns `CADB0400`, HTTP 400, for a malformed body, including
   an escaped lone surrogate half. The message gives the JSON path and byte position, for example
   `The request body is not valid JSON at $.parameters.@a.strValue (line 1, byte 97).`
@@ -159,7 +162,7 @@ default form. A string document such as `"abc"` is valid in both forms, so the m
 | --- | --- |
 | `GET /ping`, `GET /health` | Liveness; returns `status` and `dateTime`. |
 | `GET /v1/admin/stats` | Disk, CPU, and memory of this node. Needs superuser or `MONITOR` with authentication on. |
-| `POST /login`, `POST /logout` | Token exchange and revocation. |
+| `POST /login`, `POST /logout` | Token exchange and revocation. A rate-limited login returns `CADB0518`, with `Retry-After` in seconds. |
 | `POST /create-db` | `{ databaseName, ifNotExists }` |
 | `POST /drop-db` | `{ databaseName }` |
 | `POST /close-db` | `{ databaseName }` |
@@ -167,7 +170,7 @@ default form. A string document such as `"abc"` is valid in both forms, so the m
 | `POST /execute-sql-ddl` | Schema SQL. Server-level statements can omit `databaseName`. `RENAME DATABASE a TO b` (or `ALTER DATABASE a RENAME TO b`) renames a database. |
 | `POST /execute-sql-query` | `SELECT`, `SHOW`, and writes with `RETURNING`. Buffered. |
 | `POST /execute-sql-query-stream` | Same body; NDJSON streaming response. |
-| `POST /execute-sql-non-query` | `INSERT`, `UPDATE`, `DELETE`. |
+| `POST /execute-sql-non-query` | `INSERT`, `UPDATE`, `DELETE`, `CALL`, and activity statements such as `CANCEL QUERY`. |
 | `POST /start-transaction` | Returns `txnIdPT` and `txnIdCounter`. |
 | `POST /commit-transaction`, `POST /rollback-transaction` | Finalize by id. |
 | `POST /prepare-sql-statement`, `POST /close-sql-statement` | Prepared statements. |
@@ -369,8 +372,8 @@ On `/execute-sql-query-stream`, the server resolves the handle before it writes 
 ## Direct row operations
 
 - Filters: `{ "columnName": "year", "op": ">=", "value": <ColumnValue> }`. `op` is a comparison string such as `=`, `>=`, or `<`.
-- Order: `{ "columnName": "year", "type": 1 }` where `0` is ascending and `1` is descending.
-  In the current release, a `/query` request with `orderBy` returns HTTP 500 with an internal error. Sort with SQL `ORDER BY`.
+- Order: `{ "columnName": "year", "type": 1 }` where `0` is ascending (the default) and `1` is descending. List the keys in
+  priority order. A missing name or an invalid direction returns `CADB0400`, and an unknown column returns `CADB0404`. Both are HTTP 400.
 - `/insert`: `{ databaseName, tableName, values: { col: ColumnValue } }`.
 - `/query`: `{ databaseName, tableName, filters, orderBy }`.
 - `/query-by-id`: `{ databaseName, tableName, id }`.
@@ -387,7 +390,7 @@ Prefer SQL endpoints. They share the parser and executor with the engine tests.
 | Code | Action |
 | --- | --- |
 | `CADB0502`, `CADB0504`, `CADB0505` | Replay the whole transaction from a new `/start-transaction`. |
-| `CADB0509` | HTTP 500. Send the same commit or rollback again for the same `txnIdPT`/`txnIdCounter`. Do not replay the statements. For an autocommit write, check whether it was applied before you send it again. |
+| `CADB0509` | HTTP 500. Send the same commit or rollback again for the same `txnIdPT`/`txnIdCounter`. Do not replay the statements. For an autocommit write or schema change, check whether it was applied before you send it again. |
 | `CADB0400` | Bad input. With "Unknown transaction", a statement already failed. Start a new transaction. |
 | `CADB0403` | A column was named twice. Do not retry. |
 | `CADB0555` | `FOR UPDATE NOWAIT` met a held row. HTTP 409. The transaction ended. Do not replay automatically. |

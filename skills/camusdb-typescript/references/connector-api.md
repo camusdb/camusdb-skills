@@ -43,7 +43,7 @@ The package is ESM only. Import with `import { ... } from 'camusdb'`.
 | Option | Connection-string key | Default | Meaning |
 | --- | --- | --- | --- |
 | `endpoint` | `Endpoint` | required | URL, array of URLs, or comma-separated list. |
-| `database` | `Database` | required | Database sent with each request. |
+| `database` | `Database` | required | Database sent with each request. `shop@v2` selects a schema edition. See the `camusdb-migrations-and-recovery` skill. |
 | `timeoutSeconds` | `Timeout` | `10` | Request timeout. |
 | `protocol` | `Protocol` | `'rest'` | `'rest'` or `'grpc'` (`CamusProtocol.Rest`, `CamusProtocol.Grpc`). |
 | `user` | `User` (`UserId`, `Uid`, `Username`) | none | User to authenticate as. |
@@ -251,7 +251,7 @@ Presets: `DEFAULT_TRANSACTION_OPTIONS`, `OPTIMISTIC_TRANSACTION_OPTIONS`, `SNAPS
 ## Retries and errors
 
 - `withRetry<T>(operation: (attempt: number) => Promise<T>, { maxAttempts = 5, signal }?)`.
-- Backoff: 20 ms before the first retry, then 40, 80, 160, and 320 ms, capped at 400 ms, with 25 percent jitter (`computeDelayMs(attempt)`). `transaction()` uses the same schedule.
+- Backoff: 20 ms before the first retry, then 40, 80, and 160 ms, with 25 percent jitter (`computeDelayMs(attempt)`). With more attempts, the delay doubles up to 400 ms. `transaction()` uses the same schedule.
 - `isRetryable(error)` is true for `CADB0502`, `CADB0504`, `CADB0505`. It walks `cause` chains. It is false for `CADB0509`.
 - In source, `isRetryable` also matches the message markers `MustRetry`, `AlreadyLocked`, and `commit returned Aborted`.
 - `CamusError` has `code` and `message`. Use `CamusError.is(value)`; it works across package copies.
@@ -340,7 +340,7 @@ await client.call('transfer', { from: 'alice', to: 'bob', amount: 30 }); // CALL
 - A parameter name for the built `CALL` must match `@?[A-Za-z0-9_]+`. Any other name returns `CADB0400` before the request is sent (from 0.13.0).
 - A key that is a whole number sorts first in JavaScript. Give parameters names.
 - `query`, `queryOne`, `scalar`, `queryStream`, and a pipeline also accept `CALL`. The result has no rows.
-- `CALL` is not prepared, and it needs a superuser in this server version.
+- `CALL` is not prepared. With authentication on, the account needs `EXECUTE` on the procedure. Otherwise it returns `CADB0517`.
 - `CREATE TRIGGER` and `DROP TRIGGER` go to the DDL route.
 - Extension errors use `CADB08xx` codes. A conflict can replay a statement, so a trigger or a procedure can run more than once.
 

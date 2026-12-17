@@ -33,8 +33,11 @@ kahuna:
   BackupNotConfigured`.
 - Until `restore_root` is set, restore returns `403 CADB070C
   RemoteRestoreDisabled`. Restore targets must be inside `restore_root`.
-- Both roots must be owner-only (mode `0700`) and must not be symbolic links.
-  Otherwise: `CADB070F BackupInsecureRoot`.
+- `backup_dir` must not be a symbolic link, and the group or other users must not
+  have write access to it. Otherwise: `CADB070F BackupInsecureRoot`. The server sets
+  a directory that passes to owner-only (mode `0700`).
+- A restore target must not be a symbolic link or pass through one below
+  `restore_root`. Otherwise: `CADB0707 RestoreTargetConflict`.
 - A shorter base-image interval makes restore faster but uses more disk.
 
 Cluster extras (same value on every node):
@@ -86,7 +89,8 @@ the same host. A failure looks like
 
 ## The camus-cli backup commands
 
-`camus-cli` wraps every operation except restore. It is easier than curl.
+`camus-cli` wraps every operation. It is easier than curl. `backup restore` needs
+`camus-cli` 0.20.4 or later.
 
 ```text
 backup full                            take a full backup
@@ -96,6 +100,7 @@ backup list                            list the node's backup catalog
 backup chain <leaf-backup-id>          resolve and validate a restore chain
 backup gc preview                      report what retention would reclaim
 backup gc                              run retention now
+backup restore <leaf-backup-id> to '<directory>' [at '<UTC time>']
 ```
 
 - Works at the prompt, in `source` files, with `-e`, and with `-f`. Not in
@@ -104,7 +109,8 @@ backup gc                              run retention now
 - The backup API is REST only. With an explicit `Protocol=grpc` connection
   string, add `BackupEndpoint=` with the server's HTTP endpoint.
 - `BackupTimeout=` in the connection string sets the backup timeout (default
-  300 seconds).
+  300 seconds). Set a higher value for a large restore. A restore can continue on
+  the server after the client times out.
 - `backup coordinated` must reach the coordinator node. Pin `BackupEndpoint=`
   to it when `Endpoint=` lists several nodes.
 
@@ -136,12 +142,22 @@ camus-cli -c "Endpoint=http://localhost:5096;Protocol=grpc;BackupEndpoint=http:/
 
 Confirm each step with the user. A restore replaces what a server will serve.
 
-1. **Validate the chain** with `backup chain <leaf-guid>`. Pick `targetTimeMs`
-   inside the reported range.
-2. **Restore into a fresh directory** inside `restore_root`. It must be new or
-   empty: a directory with files fails with `CADB0400`. A target outside
-   `restore_root`, or one that overlaps the live `data_dir`, its `kv` or `wal`
-   subdirectory, or another job's target, fails with `409 CADB0707`.
+1. **Find and validate the chain** with `backup list` and `backup chain <leaf-guid>`.
+   Pick a time inside the reported range. If the data directory is lost, start a
+   server with the same `backup_dir` and an empty `data_dir`. The list comes from
+   `backup_dir`.
+2. **Restore into a fresh directory** inside `restore_root`. It is an absolute path on
+   the server. It must be new or empty: a directory with files fails with
+   `CADB0400`. A target outside `restore_root`, or one that overlaps the live
+   `data_dir`, its `kv` or `wal` subdirectory, or another job's target, fails with
+   `409 CADB0707`. The running server does not change.
+
+   ```text
+   backup restore a8f84658-1f1a-46de-b47e-41f8b3d47cec to '/opt/camusdb/restores/r1' at '2026-08-10 04:10:00'
+   ```
+
+   `at` is UTC. Without it, the restore uses the latest point of the chain. For a
+   script, use the HTTP request:
 
    ```bash
    curl -sX POST http://localhost:5095/v1/restore \
@@ -152,7 +168,8 @@ Confirm each step with the user. A restore replaces what a server will serve.
    The response returns `dataRoot`, `partitionsRestored`, `entriesApplied`,
    `lastAppliedPhysicalMs`, the recoverable range, and the resolved chain.
 3. **Stop the CamusDB server.**
-4. **Start a server with `data_dir` set to `dataRoot`.** The restored storage is
+4. **Start a server with `data_dir` set to the restored directory:**
+   `camusdb --data-dir /opt/camusdb/restores/r1`. The restored storage is
    at `{targetDir}/kv`, with an empty `{targetDir}/wal`. No files need moving.
    Keep the same `kahuna.storage` value and revision settings as the backup.
    Solarium does not read RocksDB files, and RocksDB does not read Solarium files.
@@ -266,19 +283,19 @@ throughput, plus the base images that overlap the window.
 | `CADB0704` | `RestoreFailed` | 500 | Failed during base copy or WAL replay. |
 | `CADB0705` | `BackupParentMissing` | 404 | `parentBackupId` does not exist. |
 | `CADB0706` | `BackupCorruptArtifact` | 422 | Artifact missing, truncated, extra, duplicated, or bad digest. |
-| `CADB0707` | `RestoreTargetConflict` | 409 | Target outside `restore_root`, or overlaps a protected path. |
+| `CADB0707` | `RestoreTargetConflict` | 409 | Target outside `restore_root`, through a symbolic link, or over a protected path. |
 | `CADB0708` | `BackupExactCheckpointUnavailable` | 409 | Backend cannot cut an exact checkpoint there. |
 | `CADB0709` | `BackupUnsupportedFormat` | 422 | Legacy or unsupported manifest format. |
 | `CADB070A` | `BackupRetryableLeadershipLoss` | 503 | Leader lost. Nothing durable applied. Retry. |
 | `CADB070B` | `BackupCancelled` | 499 | Caller cancelled. Retryable. |
-| `CADB070C` | `RemoteRestoreDisabled` | 403 | No `kahuna.restore_root`. |
+| `CADB070C` | `RemoteRestoreDisabled` | 403 | No `kahuna.restore_root`, and `kahuna.allow_unconfined_remote_restore` is `false`. |
 | `CADB070D` | `BackupTopologyChanged` | 503 | Topology changed. Nothing published. Retry. |
 | `CADB070E` | `BackupNotCoordinator` | 421 | Coordinated backup, or an incremental whose fallback must be coordinated, sent to a non-coordinator. |
-| `CADB070F` | `BackupInsecureRoot` | 500 | Root is a symlink or group/world writable. |
+| `CADB070F` | `BackupInsecureRoot` | 500 | `backup_dir` is a symlink or group/world writable. |
 | `CADB0710` | `PitrBootstrapFailed` | 500 | A joining node could not seed itself from the chain. It refuses to start. |
 
-Retryable: `CADB070A`, `CADB070B`, `CADB070D`. The rest need an operator
-decision.
+Retryable on the same node: `CADB070A`, `CADB070B`, `CADB070D`. After `CADB070E`, send
+the same request to the coordinator. The rest need an operator decision.
 
 ## WAL crash recovery basics
 

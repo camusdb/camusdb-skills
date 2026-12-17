@@ -229,9 +229,8 @@ Windows run after `WHERE`, `GROUP BY`, and `HAVING`, and before the select list,
 | `SELECT ... FOR UPDATE` with a window | `CADB0400` |
 | `SELECT DISTINCT * ... ORDER BY <window call>` | `CADB0400` |
 
-An uncorrelated subquery can read a window query, also from an outer select list.
-A select list that holds a window call refuses a correlated subquery (`CADB0533`).
-A correlated `EXISTS` body can use window functions.
+A subquery can contain a window call, correlated or not. In a correlated subquery,
+the window runs over the rows that the subquery reads for each outer row.
 
 ## Set-returning functions in FROM
 

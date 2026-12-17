@@ -186,9 +186,9 @@ SELECT * FROM orders_recovered LIMIT 10;
     FOREIGN KEY (customer_id) REFERENCES customers (id);
   ```
 
-- To get the original name back, confirm with the user, then rename:
-  `ALTER TABLE orders_recovered RENAME TO orders;`. This fails with
-  `CADB0013` if a table named `orders` exists.
+- `RELINK TO` takes any free name, also the former name. A name in use fails with
+  `CADB0013`. If you recovered into a new name, confirm with the user, then rename:
+  `ALTER TABLE orders_recovered RENAME TO orders;`.
 - A regular `DROP TABLE` keeps the table's owned sequences (identity and
   `SERIAL` columns) with the orphan. A new table with the same name gets a
   sequence with a suffix, such as `tickets_ticket_no_seq1`.
@@ -212,7 +212,8 @@ SHOW TABLES;
   `former_name`, `dropped_at`, `expires_at`.
 - Ids are never reused. If a new `sales` already exists, the old one is still
   recoverable under another name, such as `sales_before_migration`.
-- To restore the original name, confirm with the user, then
+- `RELINK TO` takes any free name, also the former name. To restore the original
+  name later, confirm with the user, then
   `RENAME DATABASE sales_recovered TO sales;` once the name is free. Rename
   when no application uses the database. An open transaction that sends its
   next statement with the old name gets `CADB0010` and is rolled back.
@@ -320,8 +321,8 @@ their retention window. `DROP DATABASE ... FORCE` waits for its purge.
 | --- | --- | --- |
 | `CADB0409` | `InvalidAsOfSystemTime` | Bad timestamp form, positive offset, future time, a clause in a subquery or CTE, or a historical `SELECT` inside an explicit transaction. |
 | `CADB0510` | `OrphanNotFound` | Unknown or reclaimed orphan id. |
-| `CADB0012` | `DatabaseAlreadyExists` | `CREATE DATABASE ... RELINK TO` target name is taken. |
-| `CADB0013` | `TableAlreadyExists` | `CREATE TABLE ... RELINK TO` target name is taken. |
+| `CADB0012` | `DatabaseAlreadyExists` | `CREATE DATABASE ... RELINK TO` target name is taken, also by an alias, or the orphan was already recovered. |
+| `CADB0013` | `TableAlreadyExists` | `CREATE TABLE ... RELINK TO` target name is taken, or the orphan was already recovered. |
 | `CADB0537` | `SnapshotPrecedesContentsGeneration` | Time travel before a truncate cut. |
 | `CADB0850` | `SnapshotPrecedesBranchFork` | Time travel in a branch before its fork. Query the source database. |
 | `CADB0847` | `SnapshotTooOld` | Retention pruned history the read needs. HTTP 409. Do not retry the same timestamp. Choose a newer one, or begin a new transaction. |
@@ -332,7 +333,7 @@ their retention window. `DROP DATABASE ... FORCE` waits for its purge.
 | `CADB0517` | `InsufficientPrivilege` | `TRUNCATE` needs both `DELETE` and `DROP` on the table. |
 | `CADB0837` | `StorageCorrupted` | The store reports damage. Not retryable. Never read it as an empty result. |
 
-An orphan that was already recovered can fail with `CADB0510`, or with
-`CADB0012` or `CADB0013`. The docs pages do not agree on the code. After any of
-these errors, check `SHOW TABLES` or `SHOW DATABASES` and `SHOW ORPHAN ...`
+An orphan that was already recovered fails with `CADB0012` (a database) or
+`CADB0013` (a table). `CADB0510` means that the id does not exist or was reclaimed.
+After any of these errors, check `SHOW TABLES` or `SHOW DATABASES` and `SHOW ORPHAN ...`
 before you try again.

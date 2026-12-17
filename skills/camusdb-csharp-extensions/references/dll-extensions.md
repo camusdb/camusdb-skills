@@ -159,7 +159,9 @@ FROM items GROUP BY category HAVING geomean(price) > 10;
 ```
 
 - `Create` makes one state per group. `Accumulate` returns `void` and takes
-  the state, then the SQL arguments. Write exactly one public `Accumulate`.
+  the state, then the SQL arguments.
+- Write exactly one public `Accumulate` and one public `Finish`. An overload returns
+  `CADB0808` when the server loads the DLL.
 - `Finish` returns a supported type, arrays included.
 - A global aggregate over zero rows still calls `Create` and `Finish`. A
   `GROUP BY` over zero rows has no groups.
@@ -278,7 +280,11 @@ CALL transfer(@from, @to, 10 * 3);
   with `CADB0822`.
 - `CALL` returns the total changed rows and no result set. Send it with the
   non-query API of your client, such as `/execute-sql-non-query`. It cannot be prepared.
-- `CALL` needs a superuser.
+- A user who is not a superuser needs `EXECUTE` on the extension:
+  `GRANT EXECUTE ON EXTENSION my_ext TO app_user;`. That grant covers all functions
+  and procedures of the extension. Without it, `CALL` returns `CADB0517`.
+- To write a procedure with no DLL, see "Inline procedures" in
+  [inline-code.md](inline-code.md).
 
 ## SQL from a DLL trigger or procedure
 
@@ -405,7 +411,8 @@ DROP EXTENSION text_utils;
   `CASCADE`.
 - Before an install or update, the coordinator checks the name, version, DLL
   SHA-256, and dependency hash on the other nodes. A responding node without
-  the build gives `CADB0835`. A node that does not respond is skipped.
+  the build gives `CADB0835`. The check skips a node that does not answer in two
+  seconds, and logs a warning that names it.
 
 ### Rolling upgrade
 
@@ -434,7 +441,7 @@ Superuser only. Node-local. Compare `sha256` across nodes to find a bad deploy.
 | --- | --- |
 | `available` | The node loaded the build. This database does not use it. |
 | `installed` | This database uses the build, and the node loaded it. |
-| `missing` | This database selected a build that the node cannot run. `path` and `trust` are null. |
+| `missing` | This database uses a build that the node did not load. The node has no DLL of that version, or its files have a different hash. `path` and `trust` are null. |
 
 Columns: `name`, `version`, `status`, `path`, `sha256`, `trust`, `requires`,
 `functions`, `triggers`, `procedures`, `aggregates`, `table_functions`, and
@@ -453,6 +460,8 @@ reports `dependencies_sha256`.
   `CREATE EXTENSION` fail.
 - Only a superuser can read the installed extensions. A dump by another user
   leaves them out, with a warning.
+- The docs do not say if a dump includes inline procedures or `EXECUTE` grants. Check
+  the dump file, and keep those statements in your own scripts.
 - Inline code needs `inline_functions_enabled` and `inline_triggers_enabled` on
   the target. A trigger with no owner on the source is owned by the user who loads the dump.
 - The browser playground cannot load extensions.

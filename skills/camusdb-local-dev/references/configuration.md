@@ -12,8 +12,9 @@ https://camusdb.github.io/docs/spill-to-disk
 ## Files
 
 - `camusdb init` writes `~/.camusdb/config.yml` (Windows: `%APPDATA%\camusdb\config.yml`).
-- `camusdb init` returns an error when the file exists. `camusdb init --force` overwrites it.
-  Confirm with the user first; it replaces their settings.
+- `camusdb init` returns an error when the file exists. `camusdb init --force` (or `-f`) overwrites
+  it. Confirm with the user first; it replaces their settings.
+- `camusdb init --help` shows the options and the resolved paths, and creates nothing.
 - `CAMUS_HOME` moves the user config to `$CAMUS_HOME/config.yml` and data to `$CAMUS_HOME/data`.
 
 Discovery order, first match wins:
@@ -182,18 +183,19 @@ after a restart, that it lost log entries it had acknowledged:
 
 The policy is separate from repairing damaged storage or restoring a backup.
 
-## Inline C# functions and triggers
+## Inline C# functions, procedures, and triggers
 
-Both creation features are off by default. Turn each on separately:
+The three creation features are off by default. Turn each on separately:
 
 ```yaml
 inline_functions_enabled: true
+inline_procedures_enabled: true
 inline_triggers_enabled: true
 ```
 
 - Restart after a change. Use the same value on every node (cluster scope).
-- Turning a feature off blocks new definitions only. Existing functions still run, and existing
-  triggers still fire.
+- A feature that you turn off blocks new definitions only. Existing functions and procedures still
+  run, and existing triggers still fire.
 - Budget keys (restart only): `inline_function_call_timeout_ms` (`1000`),
   `inline_function_allocation_limit_bytes` (16 MiB), `inline_function_array_limit` (`1048576`),
   `inline_function_source_limit_bytes` (`65536`), `inline_function_compile_timeout_ms` (`10000`,
@@ -277,7 +279,8 @@ The `LIKE` match is case-sensitive; names are lowercase. It uses the query wildc
 - It does not list computed values, such as the effective spill threshold. It lists the settings
   that produce them.
 - It is node-local. Run it against each node to compare a cluster.
-- With auth on, it needs a superuser. Other users get `CADB0517`. With auth off, anyone may run it.
+- With auth on, it needs a superuser or `MONITOR`. Other users get `CADB0517`. With auth off, anyone
+  may run it.
 - It is read-only. There is no `SET GLOBAL` and no session variable. Use `SET CLUSTER SETTING`.
 
 ## Runtime cluster settings
@@ -302,7 +305,8 @@ RESET CLUSTER SETTING default_isolation_level;
 - `scope = node` keys may differ through each node's `config.yml`. A cluster setting still applies
   to every node and overrides the file.
 - Values use `config.yml` spelling: lowercase booleans, plain numbers, enum tokens with
-  underscores and no quotes, durations in whole milliseconds.
+  underscores and no quotes. A duration is a whole number of milliseconds, or of seconds when the key
+  name ends in `_seconds`.
 - Any node accepts the statement. It commits through Raft and applies everywhere.
 - Superuser only while auth is on (`CADB0517` otherwise). Anyone may run it while auth is off.
 
@@ -334,6 +338,7 @@ RESET CLUSTER SETTING default_isolation_level;
   users as the bootstrap superuser.
 - With auth on, a plaintext request from another host returns `CADB0519` (HTTP 400), also when it
   carries no credential. Loopback requests are allowed.
+- A user name has a maximum of 255 characters.
 
 ### Auth on a multi-node cluster
 
@@ -399,29 +404,39 @@ The response holds `token`, `expiresAtUnixMs`, and `expiresInSeconds`. Send
 `Authorization: Bearer <token>` on later requests. `POST /logout` revokes it. gRPC clients
 use the `CamusAuth` service and the `authorization` metadata key.
 
+A refused login returns `CADB0518`. A rate-limit refusal gives the time until the window resets:
+`Retry-After` in seconds over HTTP, `camus-retry-after-ms` over gRPC. A refusal because the password
+checks are busy does not change the rate counters. Retry it after a short random delay.
+
 ### Privileges
 
 `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP`, `ALTER`, `INDEX`, `CREATE`,
-`MONITOR`, `ALL PRIVILEGES`. Scopes: `*.*`, `db.*`, `db.table`.
+`MONITOR`, `ALL PRIVILEGES`. Scopes: `*.*`, `db.*`, `db.table`. `EXECUTE` is separate: you grant it
+on a named routine or extension.
 
 - `CREATE TABLE` also covers views, materialized views, and sequences. `CREATE` covers inline C#
-  functions. `DROP` covers tables. Creating or dropping a database needs a superuser.
-- `MONITOR` is valid on `*.*` only. It reads node resource stats and no data. `ALL PRIVILEGES`
-  does not include it.
+  functions and procedures. `DROP` covers tables. Creating or dropping a database needs a superuser.
+- `MONITOR` is valid on `*.*` only. It reads the server diagnostics and the catalog metadata, and no
+  rows: `SHOW ENGINE STATS`, `SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`, index
+  usage, `SHOW PARTITIONS`, and the activity of all users. It shows literals of other users as `?`.
+  `ALL PRIVILEGES` does not include it.
+- `EXECUTE`: `GRANT EXECUTE ON PROCEDURE app.restock TO app;`, also `ON FUNCTION` and
+  `ON EXTENSION`. A superuser or the owner of an inline routine grants it. `PUBLIC` can call
+  functions by default, but not procedures. See the `camusdb-csharp-extensions` skill.
 - A read needs `SELECT` on every table it touches, including joins and subqueries.
 - `SELECT ... FOR UPDATE` also needs `UPDATE` on its table.
 - A write with `RETURNING` also needs `SELECT`.
 - `INSERT ... ON CONFLICT DO UPDATE` and `UPSERT` also need `UPDATE`. `ON CONFLICT DO NOTHING` needs `INSERT` only.
-- `CREATE TRIGGER` and `DROP TRIGGER` need `ALTER`. `CALL`, `SHOW EXTENSIONS`, and the `EXTENSION`
-  statements need a superuser.
+- `CREATE TRIGGER` and `DROP TRIGGER` need `ALTER`. `CALL` needs `EXECUTE` on the procedure. The
+  `EXTENSION` statements need a superuser.
 - `TRUNCATE` needs `DELETE` and `DROP`.
-- Database lifecycle DDL and user management need a superuser.
+- Database lifecycle DDL and user management need a superuser. So do the HTTP routes `/create-db`,
+  `/drop-db`, and `/close-db`.
 - `GRANT` cannot create a superuser. Only the bootstrap does.
 - `REVOKE` removes a privilege at the matching scope only. A `REVOKE` that removes nothing succeeds
   with a warning that names the broader grant that still gives the privilege. Check the result with
   `SHOW GRANTS FOR`.
-- `SHOW VARIABLES`, the cluster setting statements, `SHOW ENGINE STATS`, and `SHOW PARTITIONS` need
-  a superuser.
+- The cluster setting statements need a superuser. `MONITOR` is not sufficient for them.
 - Grant changes apply within the 1-second authorization cache TTL. `FLUSH PRIVILEGES` is rarely needed.
 - `SHOW TABLES` and `SHOW TABLES FROM db` list only the tables the caller can reach. A database the
   caller cannot see reports `DatabaseDoesntExist`.

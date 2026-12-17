@@ -139,7 +139,7 @@ GRANT SELECT ON analytics.* TO mcp;
 | `CADB0516` | Credentials absent, wrong, expired, or revoked. Fix the env and restart the client. |
 | `CADB0517` | Missing privilege. Grant access to the database or table. |
 | `CADB0518` | Login rate limit, or the limit on concurrent password verifications. Wait. |
-| `CADB0519` | Credentials over plaintext. Use `https://`. |
+| `CADB0519` | Plaintext endpoint on another host. Use `https://`, or a trusted proxy that ends TLS. |
 
 A failed tool call returns `isError: true` with the code and message, for example
 `An error occurred invoking 'select_query': CADB0517: ...`. For the codes above, the message ends
@@ -167,7 +167,7 @@ continues from one call to the next.
 | `get_statement_stats` | diagnostic | Statement statistics. Collection is off by default. |
 | `get_slow_queries` | diagnostic | The slow query log, newest first. The log is off by default. |
 | `get_index_usage` | diagnostic | Index usage of a database, or of one table |
-| `list_running_queries` | diagnostic | A non-superuser sees only their own. `cluster: true` shows all nodes. |
+| `list_running_queries` | diagnostic | A superuser or a user with `MONITOR` sees all. Other users see only their own. `cluster: true` shows all nodes. |
 | `list_connections` | diagnostic | `cluster: true` shows all nodes. |
 | `get_engine_stats` | diagnostic | Engine metrics of the node |
 | `get_settings` | diagnostic | `SHOW VARIABLES` and the cluster settings. Reads only. |
@@ -178,8 +178,8 @@ continues from one call to the next.
 | `create_table` | write | Typed columns with optional `primary`, `notNull`, `index`, `unique`, `default` |
 | `insert_rows` | write | Parameterized; chunks of 500 rows, each committed on its own |
 
-Schema and diagnostic tools are read-only. Most diagnostic tools need a superuser with auth on,
-report only the node that answers, and take an optional `like` pattern. Any other `SHOW` statement,
+Schema and diagnostic tools are read-only. Most diagnostic tools need a superuser or `MONITOR` with
+auth on, report only the node that answers, and take an optional `like` pattern. Any other `SHOW` statement,
 such as `SHOW GRANTS`, runs through `select_query`.
 
 `select_query` binds a JSON string as `STRING`, a boolean as `BOOL`, a 64-bit integer as `INT64`,
@@ -195,7 +195,10 @@ another number with up to 15 significant digits as `FLOAT64`, a longer number as
   values such as IDs. It needs the `SELECT` privilege.
 
 If one chunk fails, the chunks before it stay committed. The write tools accept only names that
-match `^[a-zA-Z_][a-zA-Z0-9_]*` and send every value as a parameter.
+match `^[a-zA-Z_][a-zA-Z0-9_]*$` and send every value as a parameter.
+
+In `create_table`, `int` and `smallint` are `int64` values with a smaller range. They are not aliases
+of `int64`.
 
 The guard checks the SQL of `select_query` and `explain_query` before it reaches CamusDB. These
 fail with `CADB0400` and are not sent:

@@ -40,6 +40,8 @@ Other skills cover nearby topics. Point to them instead of going deep:
   an identifier.
 - A plain string does not treat a backslash as an escape. Double the active
   quote to escape it. Use `E'...'` for `\n`, `\t`, and other escapes.
+- A name has ASCII letters, digits, and underscores. Names that start with `~` are
+  system names.
 - Comments are `-- ...` and `/* ... */`, with no nesting. `10 --5` is `10`: write `10 - -5`.
 - A number may group digits with one `_`: `200_000`. A hex integer (`0xFF`) may not.
 - An unknown character outside a literal or comment fails with `CADB0406`, with
@@ -55,8 +57,8 @@ SELECT 'it''s ready', "say ""hello""", 'C:\Users\data', E'line1\nline2';
 
 Read "Literals" in [references/statements.md](references/statements.md). `NUMERIC '0.1'`
 is exact, but a bare `0.1` is a float. `X'DEADBEEF'` is bytes, but `0xFF` is an integer.
-`DATE '2026-03-15'` and `TIMESTAMP '2026-03-15T12:00:00Z'` are typed; a space before the
-time fails. Date text is UTC. Date functions reject a timestamp with no `Z` or offset.
+`DATE '2026-03-15'` and `TIMESTAMP '2026-03-15T12:00:00Z'` are typed. Datetime text is UTC.
+Date functions refuse a timestamp string with no `Z` or offset: pass a typed literal.
 
 ## Placeholders
 
@@ -160,7 +162,7 @@ INSERT INTO scores (id, score) SELECT i, i * 10 FROM generate_series(1, 1000) AS
 - An uncorrelated subquery works in any expression position. `ORDER BY` and
   `GROUP BY` refuse one with `CADB0400`.
 - Correlated scalar, `EXISTS`, `IN`/`NOT IN`, and `ANY`/`ALL` subqueries work in
-  `SELECT ... WHERE`, a select list without grouping, aggregates, or windows,
+  `SELECT ... WHERE`, a select list without grouping or aggregates,
   `UPDATE ... SET`/`WHERE`, and `DELETE ... WHERE`. Elsewhere they fail with
   `CADB0533`. A name resolves in the nearest query first. Qualify columns.
 - A scalar subquery with zero rows gives `NULL`. More than one row is an error.
@@ -225,7 +227,8 @@ DELETE FROM orders AS o USING customers AS c WHERE c.id = o.customer_id AND c.cl
   Run it and `CREATE MATERIALIZED VIEW` in autocommit (`CADB0538`). `DROP TABLE`
   fails while a view depends on it (`CADB0530`).
 - Create a database explicitly: `CREATE DATABASE IF NOT EXISTS app;`. An unknown
-  database gives `CADB0010`. `USE app;` is a `camus-cli` command only.
+  database gives `CADB0010`. `USE app;` is a `camus-cli` command only. Database aliases
+  and `BEGIN EDITION` are in the `camusdb-migrations-and-recovery` skill.
 - `SHOW TABLES` lists tables only. Use `SHOW VIEWS` and `SHOW MATERIALIZED VIEWS`.
   `DROP INDEX idx ON t` needs the table.
 
@@ -273,8 +276,9 @@ Read [references/functions.md](references/functions.md) for the full catalog. Ke
   `nullif`, `if`, `greatest`, `least`, `concat`, and `json_valid` differ. `greatest`
   and `least` skip `NULL` arguments, as in PostgreSQL (not MySQL).
 - `gen_id()`, `gen_uuid_v4()`, `gen_uuid_v7()`, `random()`, and `clock_timestamp()`
-  change per call. `now()`, `current_timestamp()`, `current_date()`, and
-  `unix_timestamp()` report the start of the transaction. Write the parentheses.
+  change per call. `now()`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `CURRENT_DATE`, and
+  `unix_timestamp()` report the start of the transaction. The `CURRENT_...` and
+  `LOCAL...` words are reserved: quote a column with such a name.
 - Session functions (`current_user()`, ...) are not allowed in a `DEFAULT` or a
   `CHECK`. `age()` is volatile, so a `CHECK` cannot use it either.
 - Times are UTC. `date_add`, `date_sub`, and `DATE + INTERVAL` return `DATETIME`.
@@ -300,7 +304,7 @@ Read [references/functions.md](references/functions.md) for the full catalog. Ke
   text `'{a,b}'`. `@>`, `<@`, and `'{a,b}'` paths work on `jsonb`.
 - `jsonpath`, `doc['key']`, `row_to_json`, `jsonb_agg(x ORDER BY y)`, `NUMERIC(p, s)`,
   `ARRAY(NUMERIC)`, nested arrays, `regexp_matches`, `regexp_split_to_table`,
-  POSIX classes such as `[[:alpha:]]`.
+  POSIX classes such as `[[:alpha:]]`, `CURRENT_TIME`, `SUBSTRING(x FROM 2 FOR 3)`.
 
 ## Common mistakes
 
@@ -346,5 +350,5 @@ Public docs, under `https://camusdb.github.io/docs/` (append the page name):
 - Writes: `sql-writes` (`#defaults`, `#joined-writes`, `#on-conflict`, `#returning`),
   `insert-select-and-ctas`, `truncate-table`, `sql-transactions` (`#read-only-transactions`).
 - Objects and other: `views` (`#write-through-a-view`, `#with-check-option`),
-  `materialized-views`, `databases`, `sql-inspection`, `query-activity`, `comment-on`,
+  `materialized-views`, `databases`, `database-aliases`, `schema-editions`, `sql-inspection`, `query-activity`, `comment-on`,
   `prepared-statements`, `http-api`, `grpc-api`, `error-codes`, `settings-reference`.

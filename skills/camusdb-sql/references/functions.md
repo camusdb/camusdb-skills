@@ -28,11 +28,12 @@ linked from it, and https://camusdb.github.io/docs/data-types#intervals.
     predicate that must be stable across a scan.
   - Per statement: `statement_timestamp()`.
   - Per transaction: `now()`, `current_timestamp()`, `transaction_timestamp()`,
-    `current_date()`, `unix_timestamp()`, `unix_timestamp_ms()`.
-  - `age(...)` is marked volatile. A `CHECK` cannot use it, and a query that calls
-    it skips the result cache.
+    `current_date()`, `LOCALTIMESTAMP`, `unix_timestamp()`, `unix_timestamp_ms()`.
+  - `age(...)` is marked volatile, in both forms. A `CHECK` cannot use it, and a
+    query that calls it skips the result cache.
 - A column `DEFAULT` may call a no-argument generator such as `gen_id()`,
-  `gen_uuid_v7()`, or `now()`. A per-call generator runs once per inserted row.
+  `gen_uuid_v7()`, or `now()`, with no outer parentheses: `DEFAULT now()`,
+  `DEFAULT CURRENT_TIMESTAMP`. A per-call generator runs once per inserted row.
   `DEFAULT now()` gives every row of one `INSERT` the same time.
 - Session functions are not allowed in `DEFAULT` or `CHECK`.
 - Bad input fails with `CADB0400` `InvalidInput` unless noted.
@@ -99,14 +100,17 @@ A query with a session function bypasses the result cache.
 | `bit_length(x)` | `INT64` | 8 × bytes of `BYTES`, or of UTF-8 text. |
 | `lower(text)`, `upper(text)` | `STRING` | Case change, invariant rules. |
 | `trim(x [, set])`, `ltrim(...)`, `rtrim(...)` | same as input | No set: strip white space (text) or `0x00` (bytes). With set: strip those code points or bytes. |
+| `TRIM([BOTH \| LEADING \| TRAILING] [set] FROM x)` | same as input | The SQL-standard form. `BOTH` is the default. Put only white space between `TRIM`, `(`, and the direction: a comment there can fail with `CADB0406`. |
 | `substring(x, start [, length])`, `substr(...)` | same as input | 1-based, in code points (text) or bytes. See below. |
 | `replace(text, search, replacement)` | `STRING` | Replace every ordinal match. |
 | `strpos(x, part)` | `INT64` | 1-based code-point position of `part`, or `0`. |
-| `position(part IN x)` | `INT64` | Same as `strpos(x, part)`. `x` cannot start with `(`. |
+| `position(part IN x)` | `INT64` | Same as `strpos(x, part)`. |
 | `contains(x, part)` | `BOOL` | Ordinal substring test. Both arguments must have the same type. |
 | `starts_with(x, prefix)`, `ends_with(x, suffix)` | `BOOL` | Ordinal prefix or suffix test. |
 | `concat(value, ...)` | `STRING` | Joins scalars by their text form. Skips `NULL`; `NULL` only if all are `NULL`. An array fails. |
 | `like_escape(pattern, escape)` | `STRING` | A `LIKE` pattern with a custom escape, in backslash form. `ESCAPE` uses it. |
+
+`SUBSTRING(x FROM 2 FOR 3)` fails: write `substring(x, 2, 3)`.
 
 `substring` and `substr` follow PostgreSQL. A start below 1 uses up that part of
 the length. Without a length, a start below 1 returns the whole value. A start
@@ -227,13 +231,16 @@ SELECT radians(180), degrees(pi());                  -- about 3.141592653589793,
 
 ## Date and time
 
-Inputs: a `DATE`, a `DATETIME`, `'YYYY-MM-DD'`, or a timestamp string with `Z`
-or an offset. A local timestamp string without an offset is rejected.
+Inputs: a `DATE`, a `DATETIME`, `'YYYY-MM-DD'`, or a timestamp string with `T`,
+seconds, and `Z` or an offset with minutes. Any other timestamp string fails with
+`CADB0400`. For other datetime text, pass a typed literal or a cast:
+`date_trunc('day', TIMESTAMP '2026-03-15 12:00')`. See "Datetime text" below.
 
 | Function | Returns | Meaning |
 | --- | --- | --- |
-| `now()`, `current_timestamp()`, `transaction_timestamp()` | `DATETIME` | Start of the transaction, UTC. Write the parentheses. |
-| `current_date()` | `DATE` | UTC date of the start of the transaction. |
+| `now()`, `transaction_timestamp()` | `DATETIME` | Start of the transaction, UTC. Write the parentheses. |
+| `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP` | `DATETIME` | Same UTC value as `now()`. Empty parentheses are optional. |
+| `CURRENT_DATE` | `DATE` | UTC date of the start of the transaction. Empty parentheses are optional. |
 | `statement_timestamp()` | `DATETIME` | Start of the statement, UTC. |
 | `clock_timestamp()`, `sysdate()` | `DATETIME` | The clock at each call, UTC. |
 | `date_add(value, amount, unit)` | `DATETIME` | Add an `INT64` amount. A `DATE` becomes a `DATETIME`. |
@@ -265,6 +272,31 @@ cache. `WHERE col > now()` can use an index on `col`.
 must be 1-9999. A `NULL` argument gives `NULL`.
 
 `DATE(x)` is not a function. Write `CAST(x AS date)`.
+
+- `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `CURRENT_TIME`, and
+  `LOCALTIME` are reserved words. For a column with such a name, use backticks or
+  qualify it: `events.current_date`. A bare `current_date` calls the function.
+- `CURRENT_TIME`, `LOCALTIME`, and a precision such as `CURRENT_TIMESTAMP(3)` fail
+  with `CADB0533`. Write `date_trunc('millisecond', CURRENT_TIMESTAMP)`.
+
+### Datetime text
+
+`CAST`, `to_datetime`, a typed literal, a comparison with a datetime column, a
+column default, and an assignment accept these forms:
+
+| Text | Meaning |
+| --- | --- |
+| `2026-03-15` | Midnight UTC. |
+| `2026-03-15 12:00` | `T` or a space separates the date and the time. Seconds are optional. |
+| `2026-03-15 12:00:00+00` | An offset can be `Z`, `+hh`, `+hhmm`, or `+hh:mm`, with either sign. |
+| `2026-03-15T07:00:00.125-05:00` | With seconds, one to seven fractional digits. |
+
+The result is UTC. Text with no zone is read as UTC. For another format, use
+`to_timestamp(text, pattern)`.
+
+The docs disagree on the space. `functions-datetime` says that a space returns
+`CADB0400` also in `CAST`. `data-types` and `functions-conversion` say that `CAST`
+accepts it. Write `T` when you can.
 
 ```sql
 SELECT date_add('2024-06-15', 1, 'day');            -- 2024-06-16T00:00:00Z
@@ -459,25 +491,39 @@ PostgreSQL tokens (case-sensitive):
 | Token | Meaning |
 | --- | --- |
 | `YYYY`, `YYY`, `YY`, `Y` | Year, 4/3/2/1 digits. Short years parse to the year nearest 2020. |
+| `Y,YYY` / `CC` | Year with a comma (`2,026`) / century, `01`–`100`. `CC` can complete a short year. |
 | `IYYY`, `IW`, `ID` | ISO year, ISO week, ISO weekday (1 = Monday). |
+| `IYY`, `IY`, `I` / `IDDD` | Last 3, 2, or 1 digits of the ISO year / day of the ISO year. |
+| `J` | Julian day number. It sets the entire date in a parse. |
 | `MM` | Month `01`–`12`. |
+| `RM`, `rm` | Roman-numeral month, padded to 4. |
 | `Mon`, `MON`, `mon` | `Mar`, `MAR`, `mar`. |
 | `Month`, `MONTH`, `month` | Full month name, blank-padded to 9. |
 | `DD`, `DDD` | Day of month; day of year. |
 | `D` | Weekday, 1 = Sunday. |
 | `Dy`, `DY`, `dy` / `Day`, `DAY`, `day` | Short / full day name (full padded to 9). |
-| `WW` | Week of year; week 1 is January 1–7. |
+| `WW` / `W` | Week of year; week 1 is January 1–7 / week of month, 1–5. |
 | `Q` | Quarter. |
 | `HH`, `HH12`, `HH24` | Hour 01–12; hour 00–23. |
 | `MI`, `SS` | Minute; second. |
+| `SSSS`, `SSSSS` | Seconds since midnight. |
 | `MS`, `US` | Milliseconds; microseconds. |
-| `AM`, `PM`, `am`, `pm` | Meridian. Needs a 12-hour field in a parse. |
+| `FF1`–`FF6` | First 1 to 6 digits of the fraction. Extra digits are cut. |
+| `AM`, `PM`, `am`, `pm`, `A.M.`, `P.M.` | Meridian. Needs a 12-hour field in a parse. |
+| `AD`, `BC`, `A.D.`, `B.C.` | Era. A BC date in a parse fails. |
 | `TZ`, `tz` / `OF` | Zone abbreviation (`UTC` by default, `EST` with a zone) / offset (`+00` by default, `-05` or `+05:30` with a zone). `FMOF` drops the hour padding. A parse reads only `UTC` and `+00`. |
+| `TZH`, `TZM` | Hour and minute of the offset. `TZH` holds the sign. A parse reads `+00` and `00`. |
 | `FM` prefix | No padding for the next field. |
+| `TM` prefix | English month or day name with no padding. Works with `FM` on the same field. |
+| `FX` | No output. A parse then needs the exact spaces and padding. |
 | `"text"` | Literal text. Quote letters, as in `'YYYY-MM-DD"T"HH24:MI:SS'`. |
 
-Not supported: number formatting such as `to_char(123, '999')`, `TH`, `FX`,
-`TM`, `CC`, `J`, `RM`, `A.M.`/`P.M.`, `BC`/`AD`, `TZH`/`TZM`, `SSSS`.
+Not supported: number formatting such as `to_char(123, '999')`, and the suffixes
+`TH`, `th`, and `SP` after a field (`CADB0400`).
+
+Quote each literal word in a pattern. A letter can start a field, and a new release
+can add fields. After an upgrade, check the patterns with unquoted words, and
+rebuild an expression index that uses an affected pattern.
 
 MySQL specifiers:
 
@@ -515,7 +561,7 @@ SELECT * FROM events WHERE day = CAST(str_to_date('June 17, 2024', '%M %e, %Y') 
 | `to_float32(v)` | `FLOAT32` | From numbers or numeric text. |
 | `to_bool(v)` | `BOOL` | From bool, or `true`/`false` text in any case. |
 | `to_date(v)` | `DATE` | Same as `CAST(v AS date)`. |
-| `to_datetime(v)` | `DATETIME` | From date, datetime, or ISO-8601 text. |
+| `to_datetime(v)` | `DATETIME` | From date, datetime, or datetime text. See "Datetime text". |
 | `to_bytes(v)` | `BYTES` | From bytes, or `0x`-prefixed hex text. |
 | `to_id(v)` / `str_id(v)` | `OID` | From an OID, or 24 lowercase hex characters. |
 
@@ -660,18 +706,18 @@ usually gives `NULL`, not an error.
 | Function | Returns | Meaning |
 | --- | --- | --- |
 | `regexp_like(text, pattern [, flags])` | `BOOL` | Match test. |
-| `regexp_match(text, pattern [, flags])` | `ARRAY<STRING>` | First match: groups, or the whole match. `NULL` if none. |
+| `regexp_match(text, pattern [, flags])` | `ARRAY(STRING)` | First match: groups, or the whole match. `NULL` if none. |
 | `regexp_replace(text, pattern, repl [, flags])` | `STRING` | Replaces the first match; flag `g` replaces all. `\1`…`\9` and `\&` are back references; `$` is literal. |
 | `regexp_count(text, pattern [, start [, flags]])` | `INT64` | Non-overlapping matches. |
 | `regexp_instr(text, pattern [, start, N, endoption, flags, subexpr])` | `INT64` | 1-based position, or `0`. |
 | `regexp_substr(text, pattern [, start, N, flags, subexpr])` | `STRING` | Matched text, or `NULL`. |
-| `regexp_split_to_array(text, pattern [, flags])` | `ARRAY<STRING>` | Split at each match. |
+| `regexp_split_to_array(text, pattern [, flags])` | `ARRAY(STRING)` | Split at each match. |
 
 Flags: `i`, `c`, `m`, `n`, `s`, `x`, `g`. Unknown flags fail. The engine is
 .NET; use `\p{L}`, not `[[:alpha:]]`. A POSIX class gives no error, but it matches
 other text. The operators `~`, `~*`, `!~`, and `!~*` need two strings: a number
 fails with `CADB0407`. `regexp_matches` and
-`regexp_split_to_table` are not supported.
+`regexp_split_to_table` fail with `CADB0400` in a select list and `CADB0533` in `FROM`.
 
 A start argument and a returned position count Unicode code points from 1. The match
 itself works on UTF-16 units: `regexp_count('🙂', '.')` is 2, and
@@ -723,8 +769,8 @@ Hash a number with a cast first: `md5(x::text)`. These are not password hashes.
 | Function | Returns | Meaning |
 | --- | --- | --- |
 | `cardinality(a)` | `INT64` | Element count; empty array gives `0`. |
-| `array_length(a, 1)` | `INT64` | Empty array gives `NULL`; any other dimension gives `NULL`. |
-| `array_contains(a, v)` | `BOOL` | Membership with `IN` null semantics. A value with no comparison rule fails with `CADB0400`. |
+| `array_length(a, 1)` | `INT64` | Empty array gives `NULL`; any other dimension gives `NULL`. The dimension is required: `array_length(a)` fails with `CADB0400`. |
+| `array_contains(a, v)` | `BOOL` | Membership with `IN` null semantics. A `NULL` value over a non-empty array gives `NULL`. A value with no comparison rule fails with `CADB0400`. |
 
 ## Sequence
 

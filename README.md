@@ -17,12 +17,12 @@ matches. The skills summarize the
 | [`camusdb-sql`](skills/camusdb-sql/SKILL.md) | Write correct CamusDB SQL, including CTEs, `LATERAL`, joined writes, writes through views, intervals, time zones, correlated subqueries, and JSONB. Port SQL from PostgreSQL or MySQL. Look up scalar functions. |
 | [`camusdb-transactions`](skills/camusdb-transactions/SKILL.md) | Write transactional code: serializable isolation, wait-die locking, client retries, transactional DDL, statement timeouts, transaction limits, priority, and historical reads. |
 | [`camusdb-query-performance`](skills/camusdb-query-performance/SKILL.md) | Make a slow query fast with `EXPLAIN (ANALYZE)`, statistics, covering and expression indexes, spill to disk, and the result cache. |
-| [`camusdb-troubleshooting`](skills/camusdb-troubleshooting/SKILL.md) | Explain a `CADBxxxx` error and fix it. Diagnose a slow or stuck workload, and find or end a stuck transaction. |
+| [`camusdb-troubleshooting`](skills/camusdb-troubleshooting/SKILL.md) | Explain a `CADBxxxx` error and fix it. Diagnose a slow or stuck workload, find or end a stuck transaction, and give operators read access with `MONITOR`. |
 | [`camusdb-dotnet`](skills/camusdb-dotnet/SKILL.md) | Use the .NET driver, Dapper, and EF Core with CamusDB. |
 | [`camusdb-typescript`](skills/camusdb-typescript/SKILL.md) | Use the TypeScript connector. Call the HTTP API from any language. |
 | [`camusdb-vector-search`](skills/camusdb-vector-search/SKILL.md) | Store embeddings and run nearest-neighbor queries. |
-| [`camusdb-migrations-and-recovery`](skills/camusdb-migrations-and-recovery/SKILL.md) | Change a schema safely on a branch. Recover dropped or overwritten data. Back up, dump, and restore. |
-| [`camusdb-csharp-extensions`](skills/camusdb-csharp-extensions/SKILL.md) | Write inline C# functions and triggers in SQL, or build and install C# extension DLLs. |
+| [`camusdb-migrations-and-recovery`](skills/camusdb-migrations-and-recovery/SKILL.md) | Change a schema safely on a branch, or with schema editions and no downtime. Switch a database alias. Recover dropped or overwritten data. Back up, dump, and restore. |
+| [`camusdb-csharp-extensions`](skills/camusdb-csharp-extensions/SKILL.md) | Write inline C# functions, procedures, and triggers in SQL, or build and install C# extension DLLs. Control who can call a routine with `EXECUTE`. |
 | [`camusdb-local-dev`](skills/camusdb-local-dev/SKILL.md) | Install and run CamusDB for development (NuGet, Homebrew, Docker, Aspire), use `camus-cli`, and connect an agent through the MCP server. |
 
 ## Install

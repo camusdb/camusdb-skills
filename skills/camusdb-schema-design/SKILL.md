@@ -196,8 +196,8 @@ The rules that matter most:
 - `INT64` overflow fails with `CADB0420`. `FLOAT64` and `FLOAT32` overflow
   fails with `CADB0421`. Neither wraps or becomes infinity.
 - A `DEFAULT` can be a deterministic expression, evaluated once by the DDL. A
-  volatile default must be one zero-argument call, such as `gen_id()` or
-  `now()`. A default the column type cannot hold fails with `CADB0400`.
+  volatile default must be one zero-argument call or one `nextval('name')`. One call
+  needs no parentheses: `DEFAULT now()`. A constant does: `DEFAULT (0)`.
 
 Choose `JSONB` (alias `JSON`) to query inside a document, and `STRING` to keep
 the exact input text. `JSONB` sorts keys and rejects invalid JSON (`CADB0418`).
@@ -308,6 +308,8 @@ SEQUENCE | VIEW | MATERIALIZED VIEW` for the others. MCP agents read them. Maxim
   body; add `WITH CHECK OPTION` to keep rows inside the view.
 - Add a foreign key while child writers are quiet, or check orphans after.
 - CTAS copies no index, constraint, default, comment, or setting.
+- Old and new application versions can share one database during a migration, with
+  `BEGIN EDITION`. See `camusdb-migrations-and-recovery`.
 - Read [references/ddl-syntax.md](references/ddl-syntax.md) for other `ALTER TABLE` rules.
 
 ## Common mistakes from other databases
@@ -347,4 +349,5 @@ Public docs, under `https://camusdb.github.io/docs/`: `best-practices`, `data-ty
 `functions-uuid`, `functions-object-id`, `comment-on`, `transaction-limits`, `databases`,
 `views`, `materialized-views`, `sql-transactions#transactional-schema-changes`,
 `settings-reference#schema-limits`, `recover-dropped-objects`, `distributed-schema`,
+`schema-editions`, `database-aliases`,
 `joins-and-subqueries` (reserved `LATERAL`), and `csharp-extensions` (triggers).

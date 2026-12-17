@@ -40,7 +40,8 @@ Each row that the statement returns is locked, until the transaction ends. The
 lock is the exclusive row lock that an `UPDATE` takes.
 
 - Another transaction cannot update, delete, or lock the row.
-- A plain `SELECT` of the row is not blocked.
+- A plain `SELECT` of the row is not blocked, except in a Serializable read-write
+  transaction. There the read takes a shared lock, so it waits or gets `CADB0502`.
 - A later `UPDATE`, `DELETE`, or `FOR UPDATE` of the row in your transaction does
   not wait.
 

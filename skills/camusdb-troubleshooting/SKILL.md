@@ -1,6 +1,6 @@
 ---
 name: camusdb-troubleshooting
-description: Diagnoses CamusDB errors and runtime problems. Explains the cause, fix, and retry rule of any CADBxxxx code, such as CADB0502 TransactionConflict, CADB0504, CADB0509, CADB0506, CADB0503, CADB0536, CADB0538, CADB0555, CADB0556, CADB0558, CADB0562, CADB0565, CADB0824, CADB0847, CADB0849, CADB0400, CADB0406, CADB0420, CADB0560, CADB0600, CADB0517, CADB0837 StorageCorrupted, or inline C# codes CADB0838 to CADB0848. Diagnoses slow, stuck, or blocked workloads with SHOW QUERIES, SHOW TRANSACTIONS, KILL TRANSACTION, CANCEL QUERY, SHOW CONNECTIONS, SHOW SLOW QUERIES, SHOW STATEMENT STATS, SHOW INDEX USAGE, SHOW ENGINE STATS, SHOW PARTITIONS, SHOW VARIABLES, /v1/cluster/health, and the operator dashboard. Use when a user pastes a CamusDB error, an HTTP "status":"failed" body, a gRPC camus-error-code trailer, or a "Slow dispatch" log line, or reports latency spikes, hung queries, idle transactions that hold locks, conflict storms, refused writes, statements that fail after an upgrade, or nodes that disagree.
+description: Diagnoses CamusDB errors and runtime problems. Explains the cause, fix, and retry rule of any CADBxxxx code, such as CADB0502 TransactionConflict, CADB0504, CADB0509, CADB0506, CADB0503, CADB0536, CADB0538, CADB0556, CADB0558, CADB0562, CADB0824, CADB0847, CADB0849, CADB0400, CADB0406, CADB0420, CADB0600, CADB0517, CADB0837 StorageCorrupted, inline C# codes CADB0838 to CADB0852, or schema edition codes CADB0853 to CADB0859. Diagnoses slow, stuck, or blocked workloads with SHOW QUERIES, SHOW TRANSACTIONS, KILL TRANSACTION, CANCEL QUERY, SHOW CONNECTIONS, SHOW SLOW QUERIES, SHOW STATEMENT STATS, SHOW INDEX USAGE, SHOW ENGINE STATS, SHOW PARTITIONS, SHOW VARIABLES, /v1/cluster/health, and the operator dashboard. Use when a user pastes a CamusDB error, an HTTP "status":"failed" body, a gRPC camus-error-code trailer, or a "Slow dispatch" log line, or reports latency spikes, hung queries, idle transactions that hold locks, conflicts, refused writes, statements that fail after an upgrade, or nodes that disagree.
 ---
 
 # CamusDB troubleshooting
@@ -51,7 +51,7 @@ skill. For writing retry code, use the `camusdb-transactions` skill.
 | `CADB05xx` | Transactions, schema, prepared statements, auth, views, sequences, query cancel, transaction kill, row locks, node and statement limits. |
 | `CADB06xx` | Configuration validation. |
 | `CADB07xx` | Backup and point-in-time recovery. |
-| `CADB08xx` | C# extensions, inline functions, and triggers. Also `CADB0824`, an aborted transaction, `CADB0837`, detected storage damage, and the snapshot and read-only codes `CADB0847`, `CADB0849`, `CADB0850`. |
+| `CADB08xx` | C# extensions, inline functions, triggers, and procedures. Schema editions (`CADB0853` to `CADB0859`). Also `CADB0824`, an aborted transaction, `CADB0837`, detected storage damage, and the snapshot and read-only codes `CADB0847`, `CADB0849`, `CADB0850`. |
 
 ## Retry classes
 
@@ -60,7 +60,7 @@ skill. For writing retry code, use the `camusdb-transactions` skill.
 | Replay | `CADB0502`, `CADB0504`, `CADB0505` | The driver retry helpers replay the whole callback, with backoff. A custom client replays from `BEGIN`. |
 | Finalize | `CADB0509` | The driver's commit or rollback resends the same finalize. If it still fails, resend it for the same transaction id. Never replay. After an autocommit `CADB0509`, check whether the write applied. |
 | Retry | `CADB0503`, `CADB0520` (after re-prepare), `CADB0532`, `CADB0534`, `CADB0535`, `CADB0558`, `CADB0567` and `CADB0568` (resend the kill), `CADB070A`, `CADB070D` | Retry after the condition clears. |
-| After fix | `CADB0516`, `CADB0518`, `CADB0536`, `CADB0817`, `CADB0834`, `CADB0845`, `CADB0848` | Fresh credentials, wait out the rate limit, free disk, or deploy the extension file. Then retry. |
+| After fix | `CADB0516`, `CADB0518`, `CADB0536`, `CADB0817`, `CADB0834`, `CADB0845`, `CADB0848`, `CADB0856`, `CADB0859` | Fresh credentials, wait out the rate limit, free disk, deploy the extension file, or upgrade the nodes. Then retry. |
 | Fix first | `CADB0506`, `CADB0538`, `CADB0555`, `CADB0556`, `CADB0560`, `CADB0562`, `CADB0565`, `CADB0824`, `CADB0847`, `CADB0849`, and most `03xx`, `04xx`, `05xx` codes | Change the request, data, schema, or limit. A retry fails again. For `CADB0847`, read at a newer timestamp. |
 | Operator | `CADB0014`, `CADB0099`, `CADB0559`, `CADB0569`, `CADB0701`, `CADB0704`, `CADB0706`, `CADB070F`, `CADB0837` | Investigate. Collect logs. Never retry `CADB0837` or read it as an empty result. |
 
@@ -74,7 +74,8 @@ frequent, shard the hot row, shorten transactions, and look for idle blockers.
 
 **`CADB0504 TransactionMustRetry`.** A transient condition exhausted the
 server's internal retries: admission, routing, leader change, transport,
-range-lock wait, a 30-second wait for the DDL lock, or an unservable range.
+range-lock wait, a 30-second wait for the DDL lock, a schema change behind an
+unsettled writer, or an unservable range.
 Nothing was written. Replay with backoff. If it spikes, check admission gauges,
 elections, and DDL lock holders.
 
@@ -136,10 +137,9 @@ Begin a new transaction. It isn't retried automatically.
 a read-only transaction. Nothing changed, and the transaction aborted. Use a
 read-write transaction for the writes.
 
-**`CADB0517 InsufficientPrivilege`.** With auth on, `SHOW ENGINE STATS`,
-`SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`,
-`SHOW INDEX USAGE`, and `SHOW PARTITIONS` need a superuser. A `MONITOR` grant
-isn't enough; it serves the node stats call.
+**`CADB0517 InsufficientPrivilege`.** With auth on, the node diagnostics need a
+superuser or `GRANT MONITOR ON *.* TO user`. `SHOW CLUSTER SETTINGS` needs a
+superuser. A call to a routine needs `EXECUTE` (procedures have no `PUBLIC` grant).
 
 **`CADB0010 DatabaseDoesntExist`.** The database was never created, or the
 caller has no grant on it. Both cases return the same code on purpose.
@@ -157,9 +157,12 @@ second statement in one request. The message gives the line and column.
 **`CADB0837 StorageCorrupted`.** The store detected damage and stopped. Not
 retryable. Check `GET /v1/cluster/health` and keep the node out of service.
 
-**`CADB0838` to `CADB0848`.** Inline C# errors: compile, refused construct,
+**`CADB0838` to `CADB0852`.** Mostly inline C# errors: compile, refused construct,
 budget, feature off, missing owner, or the definition rate limit. See the
 `camusdb-csharp-extensions` skill.
+
+**`CADB0853` to `CADB0859`.** Schema editions, and a node build that is too old
+(`CADB0856`). See playbooks 30 and 31.
 
 **`CADB0847 SnapshotTooOld`.** Retention removed history that a snapshot read
 needs. CamusDB fails instead of returning missing rows. Do not retry the same
@@ -203,6 +206,9 @@ predicate, or raise the limit after you check the query.
 | DDL in `BEGIN` fails with `CADB0538`, or waits, then `CADB0504` | `holds_ddl_lock` in `SHOW CLUSTER TRANSACTIONS` | 26 |
 | Write refused with `CADB0849` | How the transaction became read-only | 27 |
 | A user keeps access after `REVOKE` | The `REVOKE` warning, `SHOW GRANTS FOR` | 28 |
+| Login refused with `CADB0518` | `Retry-After`, or its absence | 29 |
+| DDL refused with `CADB0856` | The nodes in the message | 30 |
+| `CADB0853` or `CADB0858` during a migration | `SHOW EDITIONS`, the `@edition` suffix | 31 |
 
 ## Observability tools
 
@@ -219,7 +225,7 @@ KILL TRANSACTION 'b71a90e314-t1764000000000.3';  -- rolls back, frees locks
 -- Slow statements, totals per shape (both off by default), index use
 SHOW SLOW QUERIES LIKE '%orders%';
 SHOW STATEMENT STATS LIKE '%orders%';
-SHOW INDEX USAGE FROM orders;
+SHOW CLUSTER INDEX USAGE FROM orders;
 
 -- Engine metrics since process start (take two readings, subtract)
 SHOW ENGINE STATS LIKE 'raft.wal%';
@@ -271,9 +277,8 @@ or review the spill threshold. Use the `camusdb-query-performance` skill.
   permanent for that transaction shape. Split the work. CamusDB counts the row,
   the primary-key entry, each secondary index entry, and each out-of-line value.
 - **Looking for `pg_stat_activity`, `pg_locks`, or `SHOW PROCESSLIST`.** Use
-  `SHOW QUERIES`, `SHOW TRANSACTIONS`, and `SHOW CONNECTIONS`.
-- **Looking for `pg_stat_statements` or `pg_stat_user_indexes`.** Use
-  `SHOW STATEMENT STATS` and `SHOW INDEX USAGE`.
+  `SHOW QUERIES`, `SHOW TRANSACTIONS`, and `SHOW CONNECTIONS`. For
+  `pg_stat_statements`, use `SHOW STATEMENT STATS`.
 - **Catching an error and continuing in the same transaction** (MySQL and Oracle
   habit). Any failed statement aborts it. Roll back and start again.
 - **`pg_cancel_backend`, `pg_terminate_backend`, `KILL QUERY`, or
@@ -283,13 +288,10 @@ or review the spill threshold. Use the `camusdb-query-performance` skill.
   Use `SET CLUSTER SETTING` and `RESET CLUSTER SETTING` for `runtime` settings.
   A `restart` setting returns `CADB0400`; edit `config.yml` and restart.
   `SHOW VARIABLES` is read-only.
-- **Reading `config.yml` to learn the running config.** Env vars, CLI flags,
-  and cluster settings override it. `SHOW VARIABLES` shows the effective value
-  and its `source`.
-- **Expecting cluster-wide answers from one node.** Only the `SHOW CLUSTER`
-  forms of `QUERIES`, `CONNECTIONS`, and `TRANSACTIONS` span the cluster.
-- **Adding a pooler such as PgBouncer for "too many connections".** CamusDB has
-  no per-connection process. Use the admission gate to bound work.
+- **Reading `config.yml` to learn the running config.** `SHOW VARIABLES` shows the
+  effective value and its `source`.
+- **Expecting cluster-wide answers from one node.** Only the `SHOW CLUSTER` forms of
+  `QUERIES`, `CONNECTIONS`, `TRANSACTIONS`, and `INDEX USAGE` span the cluster.
 - **Expecting long lock waits or a lock-timeout error.** CamusDB uses
   wait-die. A younger transaction that holds a lock fails at once with
   `CADB0502`. An older one waits at most `lock_wait_deadline_ms` (default
@@ -313,7 +315,7 @@ Read these files when the task needs the detail:
   meaning, fix, and retry class, and the many causes of `CADB0400`. Read it for
   any `CADBxxxx` code.
 - [references/symptom-playbooks.md](references/symptom-playbooks.md): ordered
-  checks and fixes for 28 symptoms.
+  checks and fixes for 31 symptoms.
 - [references/observability.md](references/observability.md): columns,
   metrics, settings, permissions, and log lines of each tool. Read it before
   you interpret `SHOW TRANSACTIONS`, `SHOW PARTITIONS`, or engine metrics.
@@ -335,15 +337,13 @@ Public docs:
 - https://camusdb.github.io/docs/wal-recovery
 - https://camusdb.github.io/docs/serializable-retries
 - https://camusdb.github.io/docs/serializable-transactions#row-lock-waits
-- https://camusdb.github.io/docs/sql-transactions#failed-statements
-- https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes
-- https://camusdb.github.io/docs/sql-transactions#read-only-transactions
+- https://camusdb.github.io/docs/sql-transactions
 - https://camusdb.github.io/docs/transaction-limits
 - https://camusdb.github.io/docs/settings-reference#statement-timeout
-- https://camusdb.github.io/docs/data-types#errors-before-reading-rows
 - https://camusdb.github.io/docs/time-travel-reads
 - https://camusdb.github.io/docs/sql-queries#recursive-ctes
-- https://camusdb.github.io/docs/statement-nesting-limit
-- https://camusdb.github.io/docs/sql-expression-syntax
 - https://camusdb.github.io/docs/cluster#check-storage-health
 - https://camusdb.github.io/docs/csharp-extensions
+- https://camusdb.github.io/docs/sql-authentication#monitor-the-cluster
+- https://camusdb.github.io/docs/schema-editions
+- https://camusdb.github.io/docs/camusdb-dba

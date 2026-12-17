@@ -19,30 +19,48 @@ permissions of a CamusDB diagnostic tool.
 - SHOW VARIABLES
 - Operator dashboard
 - Prometheus and OpenTelemetry
+- CamusDB DBA
 - Server log lines
 
 ## Tool summary
 
-| Tool | Answers | Scope | Needs superuser (auth on) | Off by default |
+| Tool | Answers | Scope | Privilege (auth on) | Off by default |
 | --- | --- | --- | --- | --- |
-| `SHOW QUERIES` | What runs now, for how long | Node; `SHOW CLUSTER QUERIES` for all | No; users see their own rows | No |
-| `SHOW CONNECTIONS` | Which client sockets are open, idle, or busy | Node; `SHOW CLUSTER CONNECTIONS` for all | No; users see their own rows | No |
-| `SHOW TRANSACTIONS` | Which explicit transactions are open, also idle ones, and which hold locks | Node; `SHOW CLUSTER TRANSACTIONS` for all | No; users see their own rows | No |
-| `CANCEL QUERY '<id>'` | Stops a running read | Any node forwards it | No; users cancel their own | No |
-| `KILL TRANSACTION '<id>'` | Rolls back an open transaction and frees its locks | Any node forwards it | No; users kill their own | No |
-| `SHOW SLOW QUERIES` | Which statements crossed a threshold, and why | Node | Yes | Yes |
-| `SHOW STATEMENT STATS` | Running totals per statement shape | Node | Yes | Yes |
-| `SHOW INDEX USAGE` | Which indexes statements read and write | Node | Yes | No |
-| `SHOW ENGINE STATS` | Kahuna and Kommander metrics since process start | Node | Yes | No |
-| `SHOW PARTITIONS` | Raft leaders, replicas, terms, follower lag | Node's view | Yes | No |
-| `GET /v1/cluster/health` | Readiness, storage faults, stalled replicas | Node | Details only | No |
-| `GET /v1/admin/stats` | Disk, CPU, memory, write watermark | Node | Superuser or `MONITOR` | No |
-| `SHOW VARIABLES` | Effective configuration and its source | Node | Yes (`CADB0517` otherwise) | No |
+| `SHOW QUERIES` | What runs now, for how long | Node; `SHOW CLUSTER QUERIES` for all | None for your own rows; `MONITOR` or superuser for all | No |
+| `SHOW CONNECTIONS` | Which client sockets are open, idle, or busy | Node; `SHOW CLUSTER CONNECTIONS` for all | None for your own rows; `MONITOR` or superuser for all | No |
+| `SHOW TRANSACTIONS` | Which explicit transactions are open, also idle ones, and which hold locks | Node; `SHOW CLUSTER TRANSACTIONS` for all | None for your own rows; `MONITOR` or superuser for all | No |
+| `CANCEL QUERY '<id>'` | Stops a running read | Any node forwards it | None for your own; superuser for others | No |
+| `KILL TRANSACTION '<id>'` | Rolls back an open transaction and frees its locks | Any node forwards it | None for your own; superuser for others | No |
+| `SHOW SLOW QUERIES` | Which statements crossed a threshold, and why | Node | `MONITOR` or superuser | Yes |
+| `SHOW STATEMENT STATS` | Running totals per statement shape | Node | `MONITOR` or superuser | Yes |
+| `SHOW INDEX USAGE` | Which indexes statements read and write | Node; `SHOW CLUSTER INDEX USAGE` for all | `MONITOR` or superuser | No |
+| `SHOW ENGINE STATS` | Kahuna and Kommander metrics since process start | Node | `MONITOR` or superuser | No |
+| `SHOW PARTITIONS` | Raft leaders, replicas, terms, follower lag | Node's view | `MONITOR` or superuser | No |
+| `GET /v1/cluster/health` | Readiness, storage faults, leaderless and stalled partitions | Node | None; superuser for the details | No |
+| `GET /v1/admin/stats` | Disk, CPU, memory, write watermark | Node | `MONITOR` or superuser | No |
+| `SHOW VARIABLES` | Effective configuration and its source | Node | `MONITOR` or superuser (`CADB0517` otherwise) | No |
 | Operator dashboard | Browser view, plus cancel and kill | Node; Activity can ask the cluster | Some views | No |
 | Prometheus/OTel | History, alerting, traces | Each node | Protect the endpoint | Yes |
 
 All `SHOW` statements above are node-local unless they say `CLUSTER`. Run them
-against each node. A `MONITOR` grant isn't enough for the superuser statements.
+against each node.
+
+### What a MONITOR account sees
+
+`GRANT MONITOR ON *.* TO ops;` gives an operator the diagnostics without access to
+rows. `MONITOR` is valid on `*.*` only (`CADB0515` on another scope), and
+`ALL PRIVILEGES` does not include it.
+
+- It reads all the tools above, lists all databases and tables, and reads their catalog
+  metadata. It can run plain `EXPLAIN` of a simple table query.
+- The SQL text of other users has `?` in place of each literal, and no comments.
+  `sample_sql` of `SHOW STATEMENT STATS` is always masked. A `LIKE` filter uses the
+  masked text.
+- `SHOW STATISTICS` shows `NULL` bounds for a table with no `SELECT` grant.
+- It cannot read rows, run `EXPLAIN (ANALYZE)`, run `SHOW CREATE TABLE` without
+  `SELECT`, or use `SHOW`, `SET`, or `RESET CLUSTER SETTING`.
+- It can cancel or kill its own work only. An attempt on the work of another user
+  returns `CADB0517`.
 
 ## SHOW QUERIES and CANCEL QUERY
 
@@ -89,14 +107,14 @@ Facts:
 - Over HTTP, send `CANCEL QUERY` to `/execute-sql-non-query`.
 - An id can be a bound string parameter (`CANCEL QUERY @id`). An unbound or
   non-string value returns `CADB0400`.
-- Not listed: typed row APIs (`/query`, `/insert`, `/update`, `/delete`, gRPC
-  `CamusRows`), worker-side distributed scans, and idle explicit transactions.
+- Not listed, and `CANCEL QUERY` can't stop them: row operations with no SQL text
+  (`/query`, `/insert`, `/update`, `/delete`, gRPC `CamusRows`), worker-side distributed scans, and idle explicit transactions.
   Find an idle transaction in `SHOW TRANSACTIONS`.
 - There is no `KILL CONNECTION`.
 
 | Code | Meaning |
 | --- | --- |
-| `CADB0551` | No visible running query has that id. A query of another user gives the same error. |
+| `CADB0551` | No visible running query has that id. For a regular user, a query of another user gives the same error. |
 | `CADB0552` | Not cancellable now: a write, or still parsing. |
 | `CADB0553` | The owner node didn't answer in time. The query can still run. |
 | `CADB0554` | Returned to the client of the cancelled statement. |
@@ -180,11 +198,11 @@ How a kill works:
 - If the statement doesn't end within half of
   `cluster_activity_peer_timeout_ms`, or the rollback is slow, the kill returns
   `CADB0568` and the row shows `state = 'killing'`. Send the same kill again to
-  confirm.
+  check whether the rollback ended.
 - If a `COMMIT` or `ROLLBACK` already started, one of the two wins. A kill that
   lost returns `CADB0501`.
-- Superusers see and kill all transactions. Other users see and kill their own
-  only. An id of another user's transaction returns `CADB0566`, as an unknown
+- Superusers see and kill all transactions. A `MONITOR` account sees all and kills its
+  own. Other users see and kill their own only. An id of another user's transaction returns `CADB0566`, as an unknown
   id does.
 - `SHOW TRANSACTIONS` doesn't list the tables that a transaction locks, and a
   conflict error doesn't name the holder. Look for `state = 'idle'` with a
@@ -196,7 +214,7 @@ How a kill works:
 | `CADB0566` | No visible open transaction has that id. |
 | `CADB0567` | The owner node didn't answer in time. The transaction can still be open. |
 | `CADB0568` | The kill is in effect; the rollback hasn't ended yet. |
-| `CADB0569` | The kill is in effect, but the rollback failed. Locks free when the session expires. |
+| `CADB0569` | The kill is in effect, but the rollback failed. Locks free when the coordinator session ends, after its lease expires. |
 | `CADB0501` | A commit or rollback of the transaction won, or its last commit has no known outcome yet. |
 
 ## SHOW SLOW QUERIES
@@ -291,7 +309,15 @@ on by default (`index_usage_enabled`, runtime, node-scoped).
 ```sql
 SHOW INDEX USAGE;
 SHOW INDEX USAGE FROM orders;
+SHOW CLUSTER INDEX USAGE FROM orders;   -- one row per index and node
 ```
+
+The cluster form adds two columns:
+
+- `counting` is `false` when the collection is off on that node.
+- `error` is set when a node did not answer, or does not support the form.
+
+It has the same timeout and fan-out limit as `SHOW CLUSTER QUERIES`.
 
 | Column | Meaning |
 | --- | --- |
@@ -299,7 +325,7 @@ SHOW INDEX USAGE FROM orders;
 | `index`, `unique` | Index name (`~pk` for the primary key), and whether it is unique. |
 | `reads` | Statement reads opened through the index. |
 | `constraint_reads` | Reads that enforce a unique key or a foreign key. |
-| `entries_read` | Index entries returned by all reads. |
+| `entries_read` | Entries that query reads and foreign-key checks found, plus one for each unique-key check. |
 | `last_read_at` | Newest read or constraint read. `NULL` when there was none. |
 | `writes` | Index entries written or removed by DML. |
 | `tracked_since` | When this node started counting the index. |
@@ -307,7 +333,8 @@ SHOW INDEX USAGE FROM orders;
 Facts:
 
 - An index is a candidate to drop when, over a long window on every node, `reads`
-  and `constraint_reads` are 0 and `writes` is not 0.
+  and `constraint_reads` are 0 and `writes` is not 0. In the cluster form, also check
+  that all nodes answered and that all are `counting`.
 - A unique index enforces a constraint. Zero reads does not make it removable.
 - Compare the window with `tracked_since`. Zero reads since an hour ago proves
   nothing.
@@ -334,7 +361,7 @@ SHOW ENGINE STATS LIKE 'join.%';
 | `metric` | Instrument name. |
 | `tags` | Sorted `k=v` pairs. |
 | `kind` | `counter`, `histogram`, or `gauge`. |
-| `count` | Counter total, histogram observations, or `1` for a gauge. |
+| `count` | Counter total rounded down to a whole number, histogram observations, or `1` for a gauge. |
 | `total` | Counter total or histogram sum. `NULL` for a gauge. |
 | `min`, `max`, `last` | Histogram distribution. `last` for a gauge. `NULL` for a counter. |
 
@@ -382,13 +409,13 @@ SHOW PARTITIONS;
 ```
 
 One row per Raft partition, system partition `0` first, as the answering node
-sees it. It needs a superuser and no database. Run it on each node to compare
+sees it. It needs no database. Run it on each node to compare
 their views during an election or a placement change.
 
 | Columns | What to check |
 | --- | --- |
 | `partition_id`, `kind`, `state`, `routing`, `hash_start`, `hash_end`, `generation` | Role, routing range, and map generation. |
-| `node`, `leader`, `leader_source`, `leader_is_local`, `hosted_locally` | The leader hint and the local role. `leader_source` is `local` for a hosted partition, or `gossip`. A `NULL` leader is unknown. |
+| `node`, `leader`, `leader_source`, `leader_is_local`, `hosted_locally` | The leader hint and the local role. `leader_source` is `local` for a hosted partition, or `gossip`. A `NULL` leader is unknown, or the hosted partition is leaderless. |
 | `term`, `commit_index` | Local Raft term and commit frontier. `NULL` where the node doesn't host the partition. Partition `0` has a `NULL` term. |
 | `replication_factor`, `voters`, `learners`, `removing`, `awaiting_placement` | Replica roles and placement. Factor `0` with empty `voters` means full replication. |
 | `log_ops_per_sec`, `wal_queue_depth`, `commit_wait_ms` | The leader's write load. A zero can mean a missing report. |
@@ -398,20 +425,21 @@ To find the partition of one table or index span, use `SHOW RANGES`.
 
 ## Storage health endpoint
 
-`GET /v1/cluster/health` reports whether a node can serve. Use it to keep a node
-with detected storage damage out of service.
+`GET /v1/cluster/health` reports whether a node can serve. Use it as the readiness
+check of a load balancer. It returns HTTP 503 when `ready` is `false`.
 
 | Field | Meaning |
 | --- | --- |
-| `ready`, `initialized` | `ready` is `true` when the node is initialized, is a member that isn't leaving, and its storage has no fault. It doesn't show whether the node's partitions have a majority. |
+| `ready`, `initialized` | `initialized` means that the startup finished. `ready` also needs membership, no leave in progress, no storage fault, and partition leaders. The node is not ready when the system partition, or more than half of its hosted data partitions, stay without a leader past the threshold. |
+| `leaderlessPartitions` | Hosted partitions without a leader for three times the upper election timeout (12 seconds by default). |
 | `commitStalled`, `stalledPartitions` | A partition on this node has a replica that can't catch up through backfill or a snapshot. Alert on it. |
 | `storageFault` | The engine's fault message. |
 | `partitionStorageFaults` | Faults of hosted partitions. |
 
-- A store or partition storage fault makes `ready` false, and the endpoint
-  returns HTTP 503. Read the body as well as the status.
-- A node that can't reach most of the cluster can answer `ready: true`. Its
-  writes then wait or fail.
+- Read the body as well as the status. A storage fault needs a repair. A leaderless
+  partition often means that a majority of its replicas is not reachable.
+- A node with a few leaderless data partitions can still answer `ready: true`. Writes
+  to those partitions wait or fail.
 - With authentication on, a caller that isn't a superuser sees only `ready`,
   `initialized`, and `commitStalled`. The fault messages can contain file paths.
 - The endpoint does not scan for damage or repair it. Detection covers RocksDB
@@ -491,10 +519,12 @@ dashboard_refresh_seconds: 2     # top bar refresh, live, clamped 1..300
 | View | Shows | Refresh |
 | --- | --- | --- |
 | Overview | Node health and load, activity and slow-query summaries | 5 s, slow queries 15 s |
-| Activity | Open transactions and running statements | 5 s for this node; on demand for **Cluster** |
+| Activity | Open transactions, running statements, and connections | 5 s for this node; on demand for **Cluster** |
 | Slow queries | Recent slow query log entries, full scans and spills marked | 15 s |
 | Metrics | Request rates and engine metrics | 5 s |
-| Cluster | Membership roster | 10 s |
+| Top statements | Statement shapes, by total time | 15 s |
+| Indexes | Index counters of the selected database, for this node or the cluster | On selection and on demand |
+| Cluster | Member roster and resources, Raft partitions as this node sees them | 10 s for the roster; on demand for resources |
 | Databases | Databases, branch parents, and relations | 30 s |
 | Backups | Backups visible to this node | 60 s |
 | Settings | Node settings and the cluster settings overlay | When opened |
@@ -503,8 +533,9 @@ dashboard_refresh_seconds: 2     # top bar refresh, live, clamped 1..300
   cancellable read, or **Kill transaction** to roll back a transaction and free
   its locks. A pending rollback can show `CADB0568`. Idle transactions that
   hold writes or the DDL lock are marked.
-- Superusers see all activity. Other users see their own rows. **Metrics**,
-  **Settings**, **Slow queries**, and **Cluster** need a superuser. **Databases**
+- Superusers and `MONITOR` accounts see all activity. Other users see their own rows.
+  **Metrics**, **Slow queries**, **Top statements**, **Indexes**, **Cluster**, and the
+  resource tiles need one of the two. **Settings** needs a superuser. **Databases**
   applies database grants.
 - Metrics and slow-query entries are node-local. There is no history and no
   alerting.
@@ -513,13 +544,14 @@ dashboard_refresh_seconds: 2     # top bar refresh, live, clamped 1..300
   uses `localhost` or a loopback address gets in; others get HTTP 403.
 - Scripts can call `POST /v1/dashboard/queries/cancel` (`{"queryId": ...}`)
   and `POST /v1/dashboard/transactions/kill` (`{"transactionId": ...}`) with
-  `application/json` and a matching `Origin`. The SQL statements with a bound
-  id are simpler.
+  `application/json`, and a matching `Origin` or `Sec-Fetch-Site: same-origin`. A
+  reverse proxy must pass the browser's `Host` header. The SQL statements with a
+  bound id are simpler.
 
 ## Prometheus and OpenTelemetry
 
-Off by default. Each node exports its own metrics, in standalone and cluster
-mode:
+Off by default. Prometheus needs both `enabled` and `prometheus_enabled`. Each node
+exports its own metrics, in standalone and cluster mode:
 
 ```yaml
 diagnostics:
@@ -558,6 +590,32 @@ Server metrics (Prometheus names):
 
 `SHOW ENGINE STATS` is independent of this section. It is controlled by
 `engine_metrics_enabled`.
+
+## CamusDB DBA
+
+CamusDB DBA (`camusdb-dba`, a separate repository) samples each configured node with
+`SHOW` statements and keeps the history in a local SQLite file. It reports findings:
+unused indexes, latency regressions, lock contention, and stale statistics. Use it when
+the question is "when did this begin".
+
+```bash
+dotnet publish src/CamusDB.Dba -c Release -o .local/bin   # .NET 10 SDK
+export CAMUS_DBA_CONFIG="$PWD/camusdb-dba.json"
+.local/bin/camusdb-dba collect --once
+.local/bin/camusdb-dba findings
+.local/bin/camusdb-dba report --out report.md
+```
+
+- Turn on statement statistics and the slow query log on each node first. A detector
+  with no input is marked as skipped. Read the coverage before you trust "no findings".
+- It is tested against CamusDB 0.20.0, with a superuser account. The live diagnostic
+  tools need 0.18.5 or later.
+- `collect --agent` lets a coding agent examine the findings. The agent records
+  recommendations only. The user applies each production change.
+- The history file and the agent's input can contain SQL with literal values. Ask the
+  user before you use it with production data. `diagnostics.allow_select: false` stops
+  live diagnostic `SELECT` statements.
+- Index experiments are off by default. Each one creates a database branch and drops it.
 
 ## Server log lines
 

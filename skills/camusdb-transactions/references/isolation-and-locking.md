@@ -105,6 +105,7 @@ Mode rules:
   `READ WRITE` keeps the current mode.
 - After the snapshot is fixed, `SET TRANSACTION ... READ WRITE` gives
   `CADB0400`. Start a read-write transaction for the writes.
+- In `SET TRANSACTION`, `READ ONLY` and `READ WRITE` can follow `SERIALIZABLE` only.
 - A Read Committed read-only transaction started from the client is different.
   `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE` as its first
   statement makes it Serializable and writable.
@@ -231,7 +232,7 @@ Two cluster settings tune optimistic reads:
 | --- | --- | --- |
 | Exclusive key lock plus write intent | Every write, for each modified row and index key | Detects write-write and unique-index conflicts |
 | Exclusive row lock | `SELECT ... FOR UPDATE`, at every isolation level, on each returned row | Another transaction cannot update, delete, or lock the row. A plain `SELECT` is not blocked. |
-| Shared point lock | A serializable read-write read of a row or index entry by key: a primary-key read, a row fetched through a secondary index, a unique join probe, and the inner lookup of a semi-join or `EXISTS`. An optimistic transaction takes it only with `serializable_optimistic_point_locks = true`. | A writer to that key waits, retries, or aborts. A key read as absent is locked too. Promoted to write protection if the same transaction writes the key. |
+| Shared point lock | A serializable read-write read of a row or index entry by key: a primary-key read, a row fetched through a secondary index, a unique join probe, and the index probes of a semi-join or `EXISTS`. An optimistic transaction takes it only with `serializable_optimistic_point_locks = true`. | A writer to that key waits, retries, or aborts. A key read as absent is locked too. Promoted to write protection if the same transaction writes the key. |
 | Shared range lock | A serializable read-write scan, including join leaves, the inner scan of `IN (SELECT ...)` and `EXISTS`, and a non-unique index probe in a join | Overlapping scans still run together. A write into the range waits or retries. A join leaf filter that no index serves locks the whole table. |
 | Bucket lock (escalated) | Point read locks in one table or index bucket that pass `lock_escalation_threshold` (default `1000`) | Bounded bookkeeping. Protects more rows than were read. |
 | Foreign-key parent lock | A child write | A shared lock on each distinct parent key until the transaction ends |
@@ -277,7 +278,8 @@ held row lock:
   reason, the staged mutation count, and the finalize time.
 - A `CADB0502` message includes bounded context: the table or database, a small
   sample of contended keys, and the waiting transaction mode when available.
-  Use it to find the hot key.
+  It can also name the index and the bounds of a locked range. Use it to find the hot
+  key.
 
 Ways to reduce conflicts:
 
@@ -301,8 +303,12 @@ In a cluster, a node needs a valid schema lease to serve a database:
 - A node that cannot renew its lease, or that is more than one schema version
   behind, can give `CADB0503 SchemaCatchingUp` for reads and writes. Retry
   after it catches up, or use another node.
-- A write transaction whose lease is no longer valid at commit gives
-  `CADB0502`. Replay it from `BEGIN`.
+- A write transaction gives `CADB0502` when the lease is not valid at commit, or ran
+  out after its first write. Replay it from `BEGIN`.
+
+A transaction also keeps one schema edition. Its first statement selects it, from the
+database name of the connection (`shop@v2`). A later statement that asks for another
+edition gives `CADB0400`. See the `camusdb-migrations-and-recovery` skill.
 
 ## Schema changes in a transaction
 
@@ -322,13 +328,15 @@ COMMIT;
   (its rows count toward the transaction limits); add or drop columns, indexes,
   and constraints; rename columns and indexes; set or drop `NOT NULL`; storage
   settings; regular views; drop or rename a materialized view; sequences;
-  functions, triggers, and extensions; object comments.
+  functions, procedures, triggers, and extensions; `EXECUTE` grants for `PUBLIC`;
+  object comments.
 - Refused inside a transaction with `CADB0538`: `TRUNCATE`,
   `ALTER TABLE ... REWRITE STORAGE`, `ALTER SEQUENCE ... RESTART`,
   `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and
   `CREATE TABLE ... RELINK`. So is a drop of a materialized view that an
   interrupted refresh left to clean up. Run these in autocommit.
-- `CREATE DATABASE`, `GRANT`, and `COMMENT ON DATABASE` commit separately.
+- `CREATE DATABASE`, other `GRANT` statements, and `COMMENT ON DATABASE` commit
+  separately.
 - One transaction can change the schema of one database only. A schema change
   in a second database gives `CADB0538`.
 - On a table that existed before the transaction, run a change that scans its
@@ -349,7 +357,11 @@ Locks and commit:
   until the transaction ends. Other schema changes in that database wait, also
   in autocommit. Waiters get the lock in arrival order across the cluster.
   After 30 seconds a waiter gives `CADB0504`. Writes do not wait for this lock.
-- With the setting on, autocommit schema statements share the DDL lock too.
+- With the setting on, autocommit schema statements that run at the same time on a node
+  hold the DDL lock together. The first schema change of an explicit transaction waits
+  until they finish, and can give `CADB0504` after 30 seconds.
+- A backfill or a validation gives `CADB0504` when an earlier writer did not settle its
+  commit. The message names the nodes. Retry from `BEGIN` after it settles.
 - After the commit, a concurrent write planned against the old schema can give
   `CADB0502`. If another schema change commits while the transaction is open,
   its `COMMIT` gives `CADB0502`.
@@ -420,6 +432,7 @@ Docs:
 - https://camusdb.github.io/docs/sql-transactions#read-only-transactions
 - https://camusdb.github.io/docs/sql-transactions#transactional-schema-changes
 - https://camusdb.github.io/docs/distributed-schema#transactions-and-schema-changes
+- https://camusdb.github.io/docs/schema-editions
 - https://camusdb.github.io/docs/transactions-locking-internals
 - https://camusdb.github.io/docs/sql-writes#joined-writes
 - https://camusdb.github.io/docs/settings-reference

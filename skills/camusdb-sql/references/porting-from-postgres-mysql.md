@@ -52,7 +52,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `WHERE int_col = '5'` (MySQL implicit conversion) | Fails with `CADB0400`. Write `int_col = 5` or `CAST(s AS INT64) = int_col`. |
 | `WHERE text_col = 5`, `bool_col = 1` | Fails with `CADB0400`. Cast one side. |
 | `CASE WHEN c THEN 1 ELSE '2' END` (PostgreSQL) | Fails with `CADB0400`. A quoted literal does not become a number. Cast it. |
-| Correlated subquery in the select list | Supported when the select list has no grouping, aggregate, or window call. |
+| Correlated subquery in the select list | Supported when the select list has no grouping or aggregate. |
 | Correlated subquery in `HAVING`, `JOIN ON`, or `ON CONFLICT DO UPDATE` | `CADB0533`. Move it to `WHERE`, or join a derived table. |
 | `ORDER BY (SELECT ...)`, `GROUP BY (SELECT ...)` | Refused (`CADB0400`). |
 | `ORDER BY x NULLS FIRST`, `NULLS LAST` | Not supported. `NULL` sorts first ascending and last descending. PostgreSQL does the opposite by default. |
@@ -155,7 +155,7 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `USE db;` sent through a driver or HTTP | `USE` is a `camus-cli` shell command. Set the database in the connection string or request. |
 | `CREATE SCHEMA`, `information_schema` queries | Not documented. `information_schema` is a reserved name. Use `SHOW` statements. |
 | `\d t`, `SHOW CREATE TABLE` (MySQL) | `DESCRIBE t`, `SHOW COLUMNS FROM t`, `SHOW CREATE TABLE t`. |
-| `ALTER DATABASE a RENAME TO b` | Supported. `RENAME DATABASE a TO b` also works. |
+| `ALTER DATABASE a RENAME TO b` | Supported. `RENAME DATABASE a TO b` also works. Add `WITH (ALIAS = true)` to keep the old name in use. |
 | `CREATE TABLE ... COMMENT = 'x'` (MySQL) | `COMMENT 'x'` with no `=`. |
 | `COMMENT ON CONSTRAINT`, comment on a primary-key index | Not supported. |
 | `COMMENT ON VIEW`, `COMMENT ON MATERIALIZED VIEW` | Supported. |
@@ -186,8 +186,8 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `row_to_json`, `jsonb_to_record`, `jsonb_populate_record` | Not supported. |
 | A `json` column that keeps its input text | `json` is an alias of `jsonb`. The text is canonical. |
 | `a + b::int` meaning `(a + b)::int` | `::` binds tighter. Write `(a + b)::int`. |
-| `'2024-06-15 10:30:00'` in a date function | Add an offset: `'2024-06-15T10:30:00Z'`. |
-| `TIMESTAMP '2024-06-15 10:30:00'` | The space is refused. Write `TIMESTAMP '2024-06-15T10:30:00Z'`. `DATE '2024-06-15'` works. |
+| `'2024-06-15 10:30:00'` as text in a date function | `CADB0400`. Write `TIMESTAMP '2024-06-15 10:30:00'` or `'2024-06-15T10:30:00Z'`. |
+| `TIMESTAMP '2024-06-15 10:30:00+00'` | Supported, read as UTC. `T` is the safe separator. See "Datetime text" in [functions.md](functions.md). |
 | An `INTERVAL` column | Not supported. `INTERVAL` is an expression type only. Store `CAST(i AS STRING)`, and cast the text back. |
 | `WHERE i > '1 day'` for an interval | Plain text does not compare with an interval. Write `INTERVAL '1 day'`. |
 | `SUM(i)`, `AVG(i)` over intervals | Not supported. |
@@ -212,10 +212,14 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `ln`, `log`, `log10`, `exp` | Supported. `log(base, x)` takes the base first, as in PostgreSQL. GoogleSQL `LOG(x, base)` differs. |
 | Regex `.` matching one emoji | It matches one UTF-16 unit, so an emoji counts as 2. Name the character in the pattern. |
 | `btrim(x, chars)` | `trim(x, chars)`. |
+| `TRIM(LEADING '0' FROM x)`, `TRIM(BOTH FROM x)` | Supported. |
+| `SUBSTRING(x FROM 2 FOR 3)` | Fails. Write `substring(x, 2, 3)`. |
 | `EXTRACT(YEAR FROM d)`, `YEAR(d)` | Supported. Both are `INT64`. PostgreSQL returns `numeric`, so `epoch` and `millisecond` differ. |
 | `EXTRACT(dow FROM d)`, `DAYOFWEEK(d)`, `WEEK(d, 3)` | Supported. See [functions.md](functions.md) for units and modes. |
 | `DATE(x)` | `CAST(x AS date)`. `date` is a reserved word. |
-| `CURRENT_TIMESTAMP`, `CURRENT_DATE` with no parentheses | Write `current_timestamp()`, `current_date()`. |
+| `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `LOCALTIMESTAMP` with no parentheses | Supported. All values are UTC. |
+| `CURRENT_TIME`, `LOCALTIME`, `CURRENT_TIMESTAMP(3)` | `CADB0533`. Write `date_trunc('millisecond', CURRENT_TIMESTAMP)`. |
+| A column named `current_date` or `current_time` | The words are reserved. Use backticks or qualify the column. |
 | `CURDATE()` (MySQL) | `current_date()`. It reads the start of the transaction. |
 | `now()` expecting the time of each row (MySQL `SYSDATE()`) | `now()` is the start of the transaction. Use `clock_timestamp()` or `sysdate()`. |
 | `make_date`, `make_timestamp`, `makedate`, `last_day` | Supported. A negative year (PostgreSQL BC) fails. |
@@ -231,12 +235,13 @@ Spanner. Each row says what you might write, and what to write in CamusDB.
 | `date_trunc('day', ts AT TIME ZONE 'X')`, `CONVERT_TZ` | `AT TIME ZONE` and `CONVERT_TZ` are not documented. Write `date_trunc('day', ts, 'X')`. `date_part` and `to_char` also take a zone. |
 | `UNIX_TIMESTAMP(x)`, `FROM_UNIXTIME(s)`, `to_timestamp(s)` | Supported. |
 | `to_char(123, '999')` | Not supported. Only dates format with patterns. |
+| `to_char(d, 'DDth')`, `FMDDTH` | `CADB0400`. The suffixes `TH`, `th`, and `SP` are not supported. |
 | `str_to_date(...)` compared with a `DATE` column | Returns `DATETIME`. The date compares as midnight UTC. To get a `DATE`, wrap it in `CAST(... AS date)`, or use `to_date(text, pattern)`. |
 | Unknown MySQL `%` specifier | Error, not printed text. |
 | `sha256(x)` expecting `bytea` | Returns hex text. Use `digest(x, 'sha256')` for bytes. |
 | `digest(x, 'sha224')` | Not supported. |
 | `md5(123)` | Cast first: `md5(123::text)`. |
-| `regexp_matches`, `regexp_split_to_table` | `regexp_match`, `regexp_split_to_array`. |
+| `regexp_matches`, `regexp_split_to_table` | `regexp_match`, `regexp_split_to_array`. They fail with `CADB0400` in a select list and `CADB0533` in `FROM`. |
 | `regexp_replace(s, p, r)` expecting all matches (MySQL) | Replaces the first match. Add flag `'g'`. |
 | `regexp_replace(s, p, '$1')` | Use `'\1'`. A `$` is literal. |
 | `json_extract(j, '$.a.*')`, `'$."key"'` | Not supported. Paths are `$`, `.name`, `[n]`. |

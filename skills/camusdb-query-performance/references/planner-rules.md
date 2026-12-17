@@ -29,14 +29,18 @@ cross-product repair.
 The planner picks one of six scans:
 
 1. Full table scan (`table-scan`).
-2. End-to-end scan of a forced index (`table-scan ... forced-index=`), from
-   `t@{FORCE_INDEX=idx}`, when no other scan applies.
+2. End-to-end scan of one index (`table-scan ... forced-index=`). It comes from
+   `t@{FORCE_INDEX=idx}` when no other scan applies, or from a streaming `DISTINCT`
+   or `GROUP BY`.
 3. Point lookup on a unique index (`index-lookup`).
 4. Range scan on an index (`index-range-scan`).
 5. `IN`-list probes (`index-in-list`), when repeated probes beat a wider scan.
    A constant list (literals and parameters) can be hashed once and used for
    probes. A list with a column, such as `IN (preferred_status, 'pending')`, is
-   evaluated per row and is not converted into an index seek.
+   evaluated per row and is not converted into an index seek. The list can also use
+   a later column of a composite index, when equalities fix all columns before it.
+   With an index on `(kind, year)`, `kind = 'service' AND year IN (2020, 2022)` seeks,
+   and the plan shows `prefix=1`.
 6. GIN scan for a JSONB predicate (`gin-scan`).
 
 ### Heuristic scoring
@@ -93,6 +97,11 @@ range-versus-full-scan veto applies at the 40 % breakeven.
 - Literals are normalized to the column type before index matching. Valid text
   literals convert for `OID` and `UUID` columns.
 - A range bound of `NULL` cannot drive a seek.
+- `col IS NULL` seeks an ordered, non-unique index. It also extends the equality prefix
+  of a composite index: `(shipped_at, id)` serves `shipped_at IS NULL AND id >= 1000`.
+  `expr IS NULL` works with a matching expression index.
+- A unique index has no entry for a `NULL` key, so it does not serve `IS NULL`.
+  `IS NOT NULL` is always a filter.
 - Keep an indexed column outside the calculation.
   `created_at > now() - INTERVAL '7 days'` can use an index range scan.
   `created_at + INTERVAL '7 days' > now()` gives no range bound.
@@ -178,7 +187,9 @@ CREATE INDEX events_payload_gin ON events USING GIN (payload);
 - Put the most selective equality column first when queries follow that shape.
 - The `ORDER BY` columns and directions must match an index prefix, left to
   right. `(kind ASC, year DESC)` serves `ORDER BY kind ASC, year DESC`. A column
-  that an equality filter fixes can be skipped.
+  that an equality filter fixes can be skipped. `(customer_id, placed_at DESC)` serves
+  `WHERE customer_id = 17 ORDER BY placed_at DESC LIMIT 20`, also when the query
+  fetches columns from the row. A range on the descending column can be a bound too.
 - Under key-range sharding, do not lead an index with a time column. Every
   insert then hits the last range.
 
@@ -329,6 +340,8 @@ Index nested loop execution:
 - A volatile condition, such as one using `random()`, restricts movement.
 - Join-key equality is estimated as `1 / max(NDV_left, NDV_right)`. Without
   counts the fallback selectivity is `0.1`.
+- A composite join key, such as `a.x = b.x AND a.y = b.y`, can use the composite
+  distinct count of the column pair. That count includes their correlation.
 - NULL keys match nothing. The estimate keeps only each side's share of rows that hold
   a key.
 - A single-column key, unique on neither side, with a histogram on both, uses the two
@@ -365,11 +378,12 @@ The search then prices probes at the named keys' real share of the fact column.
 
 | Shape | Plan |
 | --- | --- |
-| Uncorrelated `x IN (SELECT key FROM t)`, indexed inner column | `semi-join` with index probes |
-| Uncorrelated `x NOT IN (SELECT key FROM t)`, indexed `NOT NULL` inner column | `anti-join` |
-| Same, nullable inner column | `null-aware-anti-join` |
-| Inner column without an index | Subquery materialized; no join node |
-| Simple one-table correlated `EXISTS`, index on the correlated equality columns | Indexed seek per outer row; the full inner predicate runs after the seek |
+| Eligible uncorrelated `x IN (SELECT key FROM t)` | `hash-semi-join` or `index-semi-join` |
+| Eligible uncorrelated `x NOT IN (SELECT key FROM t)`, both key columns `NOT NULL` | `hash-anti-join` or `index-anti-join` |
+| Same, with a nullable key column | `hash-null-aware-anti-join` or `index-null-aware-anti-join` |
+| Eligible correlated `EXISTS` with an equality key | `hash-semi-join` or `index-semi-join` |
+| Eligible correlated `NOT EXISTS` with an equality key | `hash-anti-join` or `index-anti-join` |
+| `EXISTS` that is not eligible, index on the correlated equality columns | Indexed seek per outer row; the full inner predicate runs after the seek |
 | Same, without such an index | Full inner scan per outer row |
 | Other correlated scalar, `EXISTS`, `IN`/`NOT IN` or quantified body | Prepared once, then run per outer row through the full query pipeline (joins, aggregation) |
 | Uncorrelated subquery of any kind, in any expression position | Evaluated once, result folded into the outer plan |
@@ -394,12 +408,36 @@ Position rules:
   inner column can hide an outer one. Qualify columns.
 - In `UPDATE` and `DELETE`, correlated bodies read at the statement timestamp.
   They do not see changes made earlier by the same statement.
-- The semi-join and anti-join rewrites apply to eligible uncorrelated forms
-  only. A correlated `IN` runs against each outer row.
+- A correlated `IN` or `NOT IN` runs for each outer row. See the next section for the
+  forms that become a join.
 - In a join, correlation is evaluated where all referenced outer aliases are
   available.
-- A semi-join evaluates its inner `WHERE` per probe, in the subquery's own name scope.
-  It can qualify a column with the inner alias.
+- A semi-join evaluates its inner `WHERE` in the subquery's own name scope. It can
+  qualify a column with the inner alias.
+
+### Semi-joins and anti-joins
+
+A semi-join keeps each outer row that has a match. An anti-join keeps each outer row
+that has no match. The rewrite needs all of these:
+
+- The condition is in the `WHERE` of a `SELECT`, alone or joined with `AND`. A
+  condition under `OR`, `NOT`, or `CASE` runs as a general subquery.
+- It is an uncorrelated `IN` or `NOT IN`, or a correlated `EXISTS` or `NOT EXISTS`
+  with an equality key.
+- The subquery is simple enough. Check the plan to see if the rewrite applied.
+
+The planner compares two methods by cost:
+
+| Method | Work | Needs an index |
+| --- | --- | --- |
+| `hash-...` | One scan of the inner table into a hash table | No |
+| `index-...` | One probe of a single-column index per outer row | Yes |
+
+- A usable `FORCE_INDEX` hint on the inner table selects the index probes.
+- A hash table past the memory limit spills to disk. With spill off, the join uses
+  index probes or a nested loop.
+- `NOT IN` against a nullable column follows SQL `NULL` rules. Use `NOT EXISTS` when
+  you only want the rows without a match.
 
 ### Per-statement result reuse
 
@@ -544,6 +582,8 @@ A `VALUES` list gives a small inline relation:
   columns. A filter on an unindexed column can therefore get a real estimate.
   `BYTES`, `JSONB` and `ARRAY` columns and expression index keys get no column
   statistics.
+- Filter estimates use the values bound to parameters. `status = @status` gets the same
+  estimate as the literal. A parameter with no value at plan time gets a fixed estimate.
 - Equality estimate on a heavy value: that value's share from the most common values.
 - Equality estimate on any other value: `(1 − heavy shares) / (NDV − heavy count)`, at
   least one row. With no heavy value this is `1 / distinct_count`.
@@ -556,9 +596,14 @@ A `VALUES` list gives a small inline relation:
   The fallback applies without a histogram. `NOT LIKE` is `1 −` that share.
 - `a = ? AND b = ?` over a composite index uses the measured `key` row for
   `a,b`, not a product of two selectivities.
-- Manual `ANALYZE TABLE` reads the first `stats_analyze_sample_rows` (100,000)
-  rows in storage order and counts exactly within them. `0` reads all rows. It
-  reads its own snapshot and cannot make your transaction abort. In a transaction
+- Manual `ANALYZE TABLE` reads the whole table at full scan rate, so its time grows
+  with the table. Row counts, index entry counts and bounds come from the full scan.
+- `stats_analyze_sample_rows` (100,000) is the number of values that it keeps per
+  column for the histogram, as a uniform sample. It limits memory, not the scan. `0`
+  turns the sampling off. `status` in the result says when it sampled.
+- Its distinct counts are exact up to that number of distinct values, and estimates
+  above it.
+- Manual `ANALYZE TABLE` reads its own snapshot and cannot make your transaction abort. In a transaction
   with uncommitted writes, it fails with `CADB0522` and the transaction rolls
   back.
 - Automatic analyze reads all rows at up to 50,000 rows/s, builds histograms from
@@ -566,6 +611,8 @@ A `VALUES` list gives a small inline relation:
   2.3 % error). It runs one table at a time and pauses when foreground work in
   flight exceeds `auto_analyze_load_pause_threshold` (default 16).
 - Stale rule: `mutations_since_analyze >= 0.20 × row_count + 500`.
+- With `auto_analyze_enabled` off, histograms and distinct counts change only after a
+  manual `ANALYZE`.
 - Opt one table out:
 
 ```sql

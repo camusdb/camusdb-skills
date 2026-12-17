@@ -43,7 +43,7 @@ request to another node.
 | --- | --- | --- | --- | --- |
 | `CADB0010` | `DatabaseDoesntExist` | Database never created, dropped, renamed away, or (with auth) the caller has no grant on it. HTTP 404. | Create the database explicitly, fix the name, or grant access. | No |
 | `CADB0011` | `TableDoesntExist` | The table does not exist, or the name is empty. | Fix the name or create the table. | No† |
-| `CADB0012` | `DatabaseAlreadyExists` | `CREATE DATABASE` or a rename targets an existing name. | Pick another name. | No |
+| `CADB0012` | `DatabaseAlreadyExists` | `CREATE DATABASE`, `RELINK`, or a rename targets a name that a database or a database alias has. Also a relink of an orphan database that was already recovered. | Pick another name, or drop the alias. | No |
 | `CADB0013` | `TableAlreadyExists` | A table already has the name of a new object or of a renamed table. The code names the kind in the way: a view returns `CADB0524`, and a sequence returns `CADB0542`. | Pick another name, or use `CREATE TABLE IF NOT EXISTS`. | No† |
 | `CADB0014` | `SystemSpaceCorrupt` | CamusDB cannot decode or trust persisted metadata, rows, schema, index, or registry data. | Collect logs. Investigate storage. Consider restore. | Operator |
 | `CADB0015` | `TableCorrupt` | Reserved for table-level corruption. Rarely surfaced. | Investigate storage. | Operator† |
@@ -55,7 +55,7 @@ request to another node.
 | `CADB0096` | `InvalidInformationSchema` | Reserved, invalid information-schema state. | Investigate. | Operator† |
 | `CADB0097` | `InvalidPageLength` | Reserved, low-level page length. | Investigate storage. | Operator† |
 | `CADB0098` | `InvalidPageChecksum` | Reserved, low-level checksum mismatch. | Investigate storage. | Operator† |
-| `CADB0099` | `InvalidInternalOperation` | Unexpected internal state: planner, replicated index shape, row vanished during update, forwarder response. Also a node whose `key_range_sharding` disagrees with the routing of a table it opens. Also function, trigger, or extension DDL sent to a node that isn't the database's schema leader; the message names the leader. | For schema-leader DDL, send it to the named leader. Otherwise capture the statement and logs, and report it. | Operator |
+| `CADB0099` | `InvalidInternalOperation` | Unexpected internal state: planner, replicated index shape, row vanished during update, forwarder response. Also a node whose `key_range_sharding` disagrees with the routing of a table it opens. Also function, procedure, trigger, or extension DDL sent to a node that isn't the database's schema leader; the message names the leader. Also an autocommit `ADD FOREIGN KEY` whose validation waits for an earlier writer to settle; its job resumes. | For schema-leader DDL, send it to the named leader. For the foreign key, let the job resume before more changes. Otherwise capture the statement and logs, and report it. | Operator |
 
 ## CADB03xx: integrity constraints
 
@@ -81,7 +81,7 @@ request to another node.
 | `CADB0405` | `UnknownKey` | A named index doesn't exist on the table, for example in a `FORCE_INDEX` hint. In other cases, an internal key mismatch. | Fix the index name in the hint. Otherwise capture and report. | No† |
 | `CADB0406` | `SqlSyntaxError` | The parser cannot parse the text. This includes an unknown character outside a literal, quoted identifier, or comment (a stray backslash, a bare `$`), a non-breaking space (U+00A0) or byte-order mark (U+FEFF), a raw line break or tab inside a literal, a comparison chain such as `a = b = c`, and an expression in an `IN` list, such as `IN (x + 1, 2)`. The message gives the line and column. In the current release, a parse failure doesn't abort the explicit transaction. | Fix the SQL. Use backticks for reserved-word identifiers. Retype copied whitespace. Use `E'line\nnext'` for a line break in a literal. Join comparisons with `AND`. Use a subquery or separate comparisons for an `IN` expression. Roll back the transaction anyway. | No |
 | `CADB0407` | `InvalidAstStmt` | Parsed, but the shape is unsupported or unusable. Also an unknown function, even on an empty table or in an unused branch. Also a non-query statement sent to the HTTP query endpoint. | Rewrite the statement, or use the right endpoint. | No† |
-| `CADB0408` | `SchemaLimitExceeded` | Name longer than `max_identifier_length`, or over `max_columns_per_table`, `max_indexes_per_table`, `max_tables_per_database`, or `max_databases`. | Shorten or reduce. | No |
+| `CADB0408` | `SchemaLimitExceeded` | Name longer than `max_identifier_length`, or over `max_columns_per_table`, `max_indexes_per_table`, `max_tables_per_database`, or `max_databases`. Also a rename that would give a database more than eight aliases. | Shorten or reduce. | No |
 | `CADB0409` | `InvalidAsOfSystemTime` | A malformed value, a positive offset (`'+10s'`), a future time, a time at or before the epoch, or an unbound parameter. A historical `SELECT` in an explicit transaction (the transaction rolls back). The clause below the outer query: in a subquery, a CTE body, a set-operation operand, or any subquery of `INSERT`, `UPDATE`, `DELETE`, or `CREATE TABLE ... AS`. | Use a past time in autocommit. Write the clause once, on the outer query or on the outer source of `INSERT ... SELECT` or CTAS. Wrap a set operation in a derived table. | No |
 | `CADB0410` | `MalformedVector` | Vector `BYTES` not a whole number of 4-byte floats, or empty. | Fix the encoding. | No |
 | `CADB0411` | `VectorDimensionMismatch` | Distance operands differ in dimension. | Use matching dimensions. | No |
@@ -140,6 +140,10 @@ request to another node.
 - **Index keys.** An array column, or the same column twice in any letter case,
   in a primary key, unique key, or index key. A descending `STRING` or `BYTES`
   index column.
+- **Date patterns.** An unsupported field, such as `TH`, `th`, or `SP`, in `to_char`,
+  `to_timestamp`, or `to_date`.
+- **Cache hints.** Hints on two table references of one `SELECT`.
+- **Schema editions.** A transaction that tries to change its edition.
 - **Settings.** `SET CLUSTER SETTING` with an unknown key, a `restart` key (any
   `kahuna.*` key too), or a value of the wrong type. A rule between two settings
   returns `CADB0600` instead.
@@ -156,25 +160,25 @@ first. Put an extra column in `INCLUDE`, not in the key twice.
 | Code | Name | Meaning | Typical fix | Retry |
 | --- | --- | --- | --- | --- |
 | `CADB0501` | `TransactionAlreadyCompleted` | Commit or rollback on a transaction that is no longer active, or Kahuna returned a permanent commit failure. Also a `KILL TRANSACTION` that lost to the transaction's own commit or rollback (the message says that it committed), or whose last commit has no known outcome yet. | Do not resend. Start a new transaction if the work is still needed. | No† |
-| `CADB0502` | `TransactionConflict` | Lock conflict, conflicting concurrent write, or `FOR UPDATE` on a held row. Under wait-die, a younger transaction that already holds a lock or a staged write fails at once; an older one waits up to `lock_wait_deadline_ms` (500 ms), then fails. Also a schema change since the transaction started: a table that gained an index or constraint or changed its row layout, another schema change committed while the transaction was open, a view it read that another transaction changed, or a schema lease that is no longer valid at commit. Message samples contended keys, or names the commit refusal class. | Replay. Shorten transactions. Shard hot rows. | Replay |
+| `CADB0502` | `TransactionConflict` | Lock conflict, conflicting concurrent write, or `FOR UPDATE` on a held row. Under wait-die, a younger transaction that already holds a lock or a staged write fails at once; an older one waits up to `lock_wait_deadline_ms` (500 ms), then fails. Also a schema change since the transaction started: a table that gained an index or constraint or changed its row layout, another schema change committed while the transaction was open, a view it read that another transaction changed, or a schema lease that wasn't valid from the first write to the commit. Message samples contended keys, names the index and the bounds of a locked range, or names the commit refusal class. | Replay. Shorten transactions. Shard hot rows. | Replay |
 | `CADB0503` | `SchemaCatchingUp` | Node is more than one schema version behind, or can't renew its schema lease; it rejects reads and writes for that database. | Retry later or on another node. | Yes |
-| `CADB0504` | `TransactionMustRetry` | Transient start, admission, routing, leader, transport, lock-wait, replication-wait, pre-write storage conflict, unservable read range, a read that waited too long for a commit, or a schema leader change during DDL. Also a batched write that waited for another transaction's range lock until `lock_wait_deadline_ms`, a schema change that waited 30 seconds for the database's DDL lock, and sequence DDL sent to a node that isn't the schema leader. | Replay with backoff. Check admission and leadership. For a DDL lock wait, find the holder with `SHOW CLUSTER TRANSACTIONS` (`holds_ddl_lock`). Send sequence DDL to the schema leader. | Replay |
+| `CADB0504` | `TransactionMustRetry` | Transient start, admission, routing, leader, transport, lock-wait, replication-wait, pre-write storage conflict, unservable read range, a read that waited too long for a commit, or a schema leader change during DDL. Also a batched write that waited for another transaction's range lock until `lock_wait_deadline_ms`, a schema change that waited 30 seconds for the database's DDL lock, and a backfill or validation that met an earlier writer whose commit isn't settled (the message names the nodes). | Replay with backoff. Check admission and leadership. For a DDL lock wait, find the holder with `SHOW CLUSTER TRANSACTIONS` (`holds_ddl_lock`). For an unsettled writer, retry after it settles. | Replay |
 | `CADB0505` | `TransactionLifetimeExceeded` | Serializable read-write transaction passed its lifetime (1 hour default). | Roll back. Replay. Shorten it. | Replay |
 | `CADB0506` | `TransactionMutationLimitExceeded` | Would exceed 20,000 row/index mutations. HTTP 400. | Split into batches. Use `TRUNCATE` to empty a table. | No |
 | `CADB0507` | `SpillStorageUnavailable` | Cannot create the spill directory or open a spill file. | Free disk, fix permissions under `data_dir`, or use another node. | No |
 | `CADB0508` | `DatabaseHasLiveDescendants` | `DROP DATABASE` on a database with live branches. | Drop the branches first. | No |
-| `CADB0509` | `TransactionFinalizeUnresolved` | Commit or rollback has no terminal answer after bounded retries. It may have committed. The node keeps trying to resolve an outcome that its client left, also for an autocommit write. A repeated `COMMIT` on the same handle can return the recorded outcome. | Resend the same finalize for the same id. After an autocommit `CADB0509`, check whether the write applied before you send it again. | Finalize |
-| `CADB0510` | `OrphanNotFound` | `RELINK TO` or reclamation names an unknown, recovered, or reclaimed orphan id. | Check the orphan id. | No |
+| `CADB0509` | `TransactionFinalizeUnresolved` | Commit or rollback has no terminal answer after bounded retries. It may have committed. The node keeps trying to resolve an outcome that its client left, also for an autocommit write. A repeated `COMMIT` on the same handle can return the recorded outcome. | Resend the same finalize for the same id. After an autocommit `CADB0509`, check whether the write or the schema change applied before you send it again. | Finalize |
+| `CADB0510` | `OrphanNotFound` | `RELINK TO` or reclamation names an orphan id that doesn't exist, or that was reclaimed. An orphan that was already recovered gives `CADB0012` or `CADB0013`. | Check the orphan id. | No |
 | `CADB0511` | `CommentTooLong` | Comment over 65,535 characters (UTF-16 code units). The message names the object and gives the length. | Shorten it. | No |
 | `CADB0512` | `UserAlreadyExists` | `CREATE USER` on an existing user. | Use `IF NOT EXISTS`. | No |
 | `CADB0513` | `UserDoesNotExist` | `ALTER`/`DROP USER`, `GRANT`, `REVOKE` on a missing user. `GRANT` never creates users. | Create the user first. | No |
 | `CADB0514` | `UnsupportedAuthPlugin` | Plugin other than `sha256_password`. | Use `sha256_password`. | No |
 | `CADB0515` | `InvalidPrivilege` | Unknown privilege, or invalid for the scope. | Fix the `GRANT`/`REVOKE`. | No |
 | `CADB0516` | `AuthenticationFailed` | Credentials missing, invalid, expired, revoked, or rejected. HTTP 401. | Obtain fresh credentials. | After fix |
-| `CADB0517` | `InsufficientPrivilege` | Authenticated, but lacks the privilege, also on tables that joins and subqueries read. HTTP 403. `SHOW ENGINE STATS`, `SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`, `SHOW INDEX USAGE`, and `SHOW PARTITIONS` need a superuser; a `MONITOR` grant isn't enough. The node stats call accepts `MONITOR`. | Grant the privilege or use a superuser. | No |
-| `CADB0518` | `TooManyAuthAttempts` | Login rate limit or hash concurrency guard. | Wait for the rate-limit window. | After fix |
+| `CADB0517` | `InsufficientPrivilege` | Authenticated, but lacks the privilege, also on tables that joins and subqueries read. HTTP 403. The node diagnostics, such as `SHOW ENGINE STATS` and `SHOW SLOW QUERIES`, need a superuser or `MONITOR ON *.*`. `SHOW CLUSTER SETTINGS` and `SET CLUSTER SETTING` need a superuser. Also a call to a routine with no `EXECUTE`, and a cancel or a kill of another user's work by a `MONITOR` account. | Grant the privilege or use a superuser. `ALL PRIVILEGES` includes neither `MONITOR` nor `EXECUTE`. | No |
+| `CADB0518` | `TooManyAuthAttempts` | Login rate limit for the account or the source address, or too many password checks at the same time. The second case doesn't change the rate counters. | For a rate limit, wait for the time in the HTTP `Retry-After` header (seconds) or the gRPC `camus-retry-after-ms` trailer. With no such value, retry after a short random delay. | After fix |
 | `CADB0519` | `InsecureTransport` | A plaintext request from another host while authentication and TLS are required. An anonymous request gets it too. HTTP 400. | Use HTTPS, or a trusted TLS proxy with `AllowInsecureCredentials`. | No |
-| `CADB0520` | `UnknownPreparedStatement` | Handle not on this node, stream, or principal: expired, closed, other stream, other node, or restart. | Prepare again and replay once. | Yes |
+| `CADB0520` | `UnknownPreparedStatement` | Handle not on this node, stream, or principal: expired, closed, other stream, other node, or restart. | Prepare again and replay once. On gRPC, prepare on the current stream. | Yes |
 | `CADB0521` | `PreparedStatementLimitExceeded` | Count cap, byte budget, or size cap exceeded. | Close handles, reduce distinct SQL shapes, or tune limits. | No |
 | `CADB0522` | `AnalyzeRequiresNoPendingWrites` | `ANALYZE` inside a transaction with uncommitted writes. | Commit or roll back first. | No |
 | `CADB0523` | `ViewDoesntExist` | Missing view, a statement for the other view kind (such as `DROP VIEW` on a materialized view), or `SHOW STATISTICS FOR` a plain view. | Fix the name or the statement; query base tables' statistics. | No |
@@ -212,7 +216,7 @@ first. Put an extra column in `INCLUDE`, not in the key twice.
 | `CADB0555` | `LockNotAvailable` | `SELECT ... FOR UPDATE NOWAIT` met a held row. The transaction ended. HTTP 409, gRPC `ABORTED`. | Do not replay automatically. Let the application pick other work, or retry later. | No |
 | `CADB0556` | `ResultSetTooLarge` | A buffered result passed `max_buffered_result_rows` or `max_buffered_result_bytes`. The statement rolled back, including a write with `RETURNING`. HTTP 400, gRPC `RESOURCE_EXHAUSTED`. | Use a streaming transport, or page with `LIMIT`. | No† |
 | `CADB0557` | `StatementTooLarge` | Inline SQL text passed `max_statement_bytes`. Refused before the parse. HTTP 413, gRPC `INVALID_ARGUMENT`. | Bind large values as parameters, or split the statement. | No† |
-| `CADB0558` | `ConcurrencyLimitExceeded` | The node reached `max_open_explicit_transactions`, or `cluster_activity_max_concurrent_fan_outs` for the `SHOW CLUSTER` forms. Nothing ran. HTTP 503, gRPC `RESOURCE_EXHAUSTED`. | Retry after a back-off. Find leaked transactions with `SHOW TRANSACTIONS`. | Yes† |
+| `CADB0558` | `ConcurrencyLimitExceeded` | The node reached `max_open_explicit_transactions`, or `cluster_activity_max_concurrent_fan_outs` for the `SHOW CLUSTER` forms. Nothing ran. HTTP 503, gRPC `RESOURCE_EXHAUSTED`. | Retry after a back-off. Find leaked transactions with `SHOW TRANSACTIONS`. | Yes |
 | `CADB0559` | `JsonbValueCorrupt` | Stored `JSONB` bytes do not decode: damage, or a value from a newer build. HTTP 500. | Investigate storage and node versions. | Operator† |
 | `CADB0560` | `RecursiveQueryLimitExceeded` | A recursive CTE passed `max_recursive_cte_iterations` (default 10,000 steps that produce rows) or `max_recursive_cte_rows` (default 10,000,000 rows, seed rows included). HTTP 400. | Add a stopping predicate. Raise a limit with `SET CLUSTER SETTING` only after you check the query. `0` disables a limit. | No† |
 | `CADB0561` | `TableFunctionRowLimitExceeded` | One read of a function in `FROM`, such as `generate_series`, produced more than `max_table_function_rows` rows (default 5,000,000), counted before `WHERE`. A `LIMIT` after a sort or an aggregate can't stop the read. HTTP 400. | Narrow the arguments, or raise the runtime cluster setting. `0` or less disables it. | No |
@@ -223,7 +227,7 @@ first. Put an extra column in `INCLUDE`, not in the key twice.
 | `CADB0566` | `TransactionNotFound` | `KILL TRANSACTION` found no open transaction with that id that the caller can see: it ended, the id is wrong, or it belongs to another user. HTTP 404. | Check the id with `SHOW CLUSTER TRANSACTIONS`. | No† |
 | `CADB0567` | `TransactionOwnerUnreachable` | The node that owns the transaction id didn't answer before the timeout. The transaction can still be open. HTTP 503. | Send the kill again. | Yes† |
 | `CADB0568` | `TransactionKillPending` | The kill is in effect, but the rollback hasn't ended: a statement of the transaction still runs, or the rollback is in progress. The kill waits half of `cluster_activity_peer_timeout_ms`. The row shows `state = 'killing'`. The rollback releases the locks when it ends. HTTP 409, gRPC `DEADLINE_EXCEEDED`. | Send the same kill again to confirm. | Yes† |
-| `CADB0569` | `TransactionKillRollbackFailed` | The kill is in effect, but the rollback failed. The transaction can't run statements or commit. The storage node releases its locks when the transaction's session expires. The same kill returns this code again. HTTP 500, gRPC `INTERNAL`. | Don't resend it to get success. Check the node log, and wait for the session to expire. | Operator† |
+| `CADB0569` | `TransactionKillRollbackFailed` | The kill is in effect, but the rollback failed. The transaction can't run statements or commit. Its locks are released when the storage layer ends the coordinator session, after its lease expires. The same kill returns this code again. HTTP 500, gRPC `INTERNAL`. | Don't resend it to get success. Check the node log, and wait for the session to expire. | Operator† |
 
 ## CADB06xx: configuration
 
@@ -248,17 +252,17 @@ range.
 | --- | --- | --- | --- | --- |
 | `CADB0700` | `BackupNotConfigured` | `kahuna.backup_dir` is unset. HTTP 503. | Configure the backup directory. | No |
 | `CADB0701` | `BackupChainInvalid` | No full root, a gap, a broken link, or a cycle. HTTP 422. | Inspect the chain. | Operator |
-| `CADB0702` | `BackupNeedsFullBackup` | Incremental parent aged past retention. HTTP 409. | Take a full backup. | No |
+| `CADB0702` | `BackupNeedsFullBackup` | Reserved, and not returned in practice. When an increment isn't possible, CamusDB takes a full backup. | None. | No |
 | `CADB0703` | `RestorePointOutOfWindow` | Restore point outside the chain coverage. HTTP 422. | Pick a covered time. | No |
 | `CADB0704` | `RestoreFailed` | Failure copying the base image or replaying WAL. HTTP 500. | Investigate logs and artifacts. | Operator |
 | `CADB0705` | `BackupParentMissing` | `parentBackupId` does not exist. HTTP 404. | Use a valid parent. | No |
 | `CADB0706` | `BackupCorruptArtifact` | Artifact missing, truncated, extra, duplicated, or bad digest. HTTP 422. | Investigate the backup storage. | Operator |
-| `CADB0707` | `RestoreTargetConflict` | Destination exists or overlaps a protected path. HTTP 409. | Choose another target. | No |
+| `CADB0707` | `RestoreTargetConflict` | Destination is outside `kahuna.restore_root`, goes through a symlink, or overlaps a protected path. HTTP 409. | Choose another target. | No |
 | `CADB0708` | `BackupExactCheckpointUnavailable` | Backend cannot cut an exact checkpoint there. HTTP 409. | Choose another cut. | No† |
 | `CADB0709` | `BackupUnsupportedFormat` | Legacy or unsupported manifest format. HTTP 422. | Use a supported backup. | No† |
 | `CADB070A` | `BackupRetryableLeadershipLoss` | Leader lost mid-operation. Nothing durable applied. HTTP 503. | Retry once a leader is elected. | Yes |
 | `CADB070B` | `BackupCancelled` | The caller cancelled. HTTP 499. | Run again if wanted. | Yes (per backup docs) |
-| `CADB070C` | `RemoteRestoreDisabled` | No `kahuna.restore_root` and no unconfined opt-in. HTTP 403. | Configure `kahuna.restore_root`. | No |
+| `CADB070C` | `RemoteRestoreDisabled` | No `kahuna.restore_root`, and `kahuna.allow_unconfined_remote_restore` is `false`. HTTP 403. | Configure `kahuna.restore_root`. | No |
 | `CADB070D` | `BackupTopologyChanged` | Topology changed during a coordinated backup. Nothing published. HTTP 503. | Retry once membership is stable. | Yes |
 | `CADB070E` | `BackupNotCoordinator` | Coordinated backup on a non-coordinator node. HTTP 421. | Send it to the coordinator. | No |
 | `CADB070F` | `BackupInsecureRoot` | Backup or restore root is a symlink, or group/world-writable. HTTP 500. | Fix the directory and permissions. | Operator |
@@ -279,7 +283,7 @@ range.
 | `CADB0805` | `ExtensionDuplicateMember` | A member name collides with a built-in, or one extension defines it twice. | Rename the member. | Operator† |
 | `CADB0806` | `ExtensionVerificationFailed` | A SAFE assembly failed the static check. The message lists every finding. | Fix the extension. Move it to `unsafe_extension_assemblies` only after a review. | Operator† |
 | `CADB0807` | `ExtensionAssemblyRefused` | At run time, a SAFE extension asked for an assembly outside the allow-list. HTTP 500. | Fix the extension, or review it for the unsafe list. | Operator† |
-| `CADB0808` | `ExtensionInvalidSignature` | A member has a shape the server cannot bind. | Fix the signature or constructor. | Operator† |
+| `CADB0808` | `ExtensionInvalidSignature` | A member has a shape the server cannot bind. Also an aggregate with more than one public `Accumulate` or `Finish`. | Fix the signature or constructor. | Operator† |
 | `CADB0809` | `ExtensionFunctionFailed` | An extension function threw. The message names it. HTTP 400. | Fix the input or the function. | No† |
 | `CADB0810` | `ExtensionValueOutOfRange` | A `NUMERIC` does not fit `decimal`, or a returned `decimal` does not fit `NUMERIC`. HTTP 400. | Fix the value. | No† |
 | `CADB0811` | `TriggerTypeNotFound` | `CREATE TRIGGER` names a type no loaded extension defines. HTTP 400. | Fix the type name. | No† |
@@ -292,7 +296,7 @@ range.
 | `CADB0818` | `TriggerFailed` | A trigger threw. The statement wrote nothing. HTTP 400. | Fix the data or the trigger. | No† |
 | `CADB0819` | `ExtensionNestingTooDeep` | Triggers and procedures nested SQL past 16 levels. HTTP 400. | Remove the recursion. | No† |
 | `CADB0820` | `ExtensionStatementRefused` | Extension SQL ran something other than `SELECT`, `INSERT`, `UPDATE`, `DELETE`. HTTP 400. | Remove the statement. | No† |
-| `CADB0821` | `ProcedureNotFound` | `CALL` names no procedure in a loaded extension. HTTP 404. | Fix the name or install the extension. | No† |
+| `CADB0821` | `ProcedureNotFound` | `CALL` names no procedure. HTTP 404. | Fix the name, create the inline procedure, or install the extension. | No† |
 | `CADB0822` | `ProcedureFailed` | A procedure threw. All writes of the `CALL` rolled back. HTTP 400. | Fix the input or the procedure. | No† |
 | `CADB0823` | `ExtensionCaughtSqlError` | Extension code caught an error from its own SQL and returned. The transaction can only roll back. HTTP 400. | Let the error propagate. Roll back. | No† |
 | `CADB0824` | `TransactionRollbackOnly` | A statement or commit ran on a transaction that an earlier failed statement aborted. A commit rolls it back. The message names the failed statement. HTTP 409, gRPC `FAILED_PRECONDITION`. | Roll back. Stop catching the error and continuing. Handle the named error. | No† |
@@ -301,7 +305,7 @@ range.
 | `CADB0827` | `ExtensionManifestInvalid` | No `[assembly: CamusExtension]` manifest, or a bad name, version, or `Requires` entry. | Fix the manifest. | Operator† |
 | `CADB0828` | `ExtensionNotAvailable` | `CREATE` or `ALTER EXTENSION` names a build this node does not load. HTTP 400. | Deploy the file and list it in `extension_assemblies`. | After fix† |
 | `CADB0829` | `ExtensionAlreadyInstalled` | The extension is already installed in this database. HTTP 409. | Skip the statement. | No† |
-| `CADB0830` | `ExtensionNotInstalled` | `ALTER` or `DROP EXTENSION` or `CREATE TRIGGER` needs an extension not installed here. HTTP 404. | Install it, or fix the name. | No† |
+| `CADB0830` | `ExtensionNotInstalled` | `ALTER` or `DROP EXTENSION`, `CREATE TRIGGER`, `GRANT`, or `REVOKE` needs an extension not installed here. HTTP 404. | Install it, or fix the name. | No† |
 | `CADB0831` | `ExtensionRequirementMissing` | A required extension is not installed in the database. HTTP 400. | Install it first. | No† |
 | `CADB0832` | `ExtensionMemberConflict` | Another installed extension defines the same member name. HTTP 409. | Drop one, or rename the member. | No† |
 | `CADB0833` | `ExtensionHasDependents` | Dependent extensions or objects block a drop, or the target version lacks a member in use. The message lists them. HTTP 409. | Drop the dependents first. | No† |
@@ -310,22 +314,39 @@ range.
 | `CADB0836` | `TriggerRowMappingInvalid` | A typed trigger's row class does not fit the table. The message lists the problems. HTTP 400. | Fix the row class or the table. | No† |
 | `CADB0837` | `StorageCorrupted` | The storage engine (RocksDB or Solarium) detected damage and stopped serving that store. HTTP 500, gRPC `DATA_LOSS`. The node reports the fault in `GET /v1/cluster/health`. | Never treat it as an empty result. Keep the node out of service. Recover from replicas or a backup. See `observability.md`. | Operator |
 
-### Inline C# functions and triggers
+### Inline C# functions, triggers, and procedures
 
-These cover `CREATE FUNCTION ... LANGUAGE csharp` and `CREATE TRIGGER ...
-LANGUAGE csharp`. Compile and policy errors name the source positions where they
+These cover `CREATE FUNCTION`, `CREATE TRIGGER`, and `CREATE PROCEDURE` with
+`LANGUAGE csharp`. Compile and policy errors name the source positions where they
 can. For writing or fixing inline code, use the `camusdb-csharp-extensions`
 skill.
 
 | Code | Name | Meaning | Typical fix | Retry |
 | --- | --- | --- | --- | --- |
 | `CADB0838` | `InlineFunctionCompileFailed` | Compilation failed, or passed its deadline (`inline_function_compile_timeout_ms`, 10 s). The message gives line and column. HTTP 400. | Fix the C# body. | No† |
-| `CADB0839` | `InlineFunctionRefused` | The source or signature uses a construct outside the allowed subset: files, network, reflection, threads, async in a function, clock or `Random` in a function, a regex with no timeout, an unsupported type. Also trigger SQL text for `Sql.ExecuteAsync` or `Sql.QueryAsync` that is not a compile-time constant, or these methods taken as delegates. The message lists each construct and position. HTTP 400. | Rewrite with allowed APIs. Pass values through `Sql.Set` parameters. | No† |
+| `CADB0839` | `InlineFunctionRefused` | The source or signature uses a construct outside the allowed subset: files, network, reflection, threads, async in a function, clock or `Random` in a function, a regex with no timeout, an unsupported type. Also SQL text for `Sql.ExecuteAsync` or `Sql.QueryAsync` that is not a compile-time constant, a call of them with no `await`, or these methods taken as delegates. The message lists each construct and position. HTTP 400. | Rewrite with allowed APIs. Pass values through `Sql.Set` parameters. | No† |
 | `CADB0840` | `InlineFunctionBudgetExceeded` | A call or trigger fire passed its time (1 s), allocation (16 MiB), array (1,048,576 elements), or stack budget. Recursion too deep for the stack returns it too. The message names the setting. `CANCEL QUERY` doesn't stop a running inline call; `statement_timeout_ms` bounds a statement that calls it per row. HTTP 400. | Fix the body or the input, or raise the `inline_function_*` budget. | No† |
-| `CADB0841` | `InlineFunctionsDisabled` | `inline_functions_enabled` or `inline_triggers_enabled` is off (the default), or this server build has no compiler. HTTP 400. | Ask the operator to enable it on every node and restart. | No† |
+| `CADB0841` | `InlineFunctionsDisabled` | `inline_functions_enabled`, `inline_triggers_enabled`, or `inline_procedures_enabled` is off (the default), or this server build has no compiler. HTTP 400. | Ask the operator to enable it on every node and restart. | No† |
 | `CADB0842` | `FunctionAlreadyExists` | The function exists, or its name collides with a built-in or an extension member. HTTP 409. | Pick another name, or use `CREATE OR REPLACE`. | No† |
 | `CADB0843` | `FunctionNotFound` | `DROP`, `ALTER`, or `SHOW CREATE FUNCTION` names a missing inline function. HTTP 404. | Fix the name. | No† |
 | `CADB0844` | `FunctionHasDependents` | A view, materialized view, `CHECK`, or inline trigger body calls the function, so a drop or a change of parameter or result types is refused. HTTP 409. | Drop or rewrite the dependents first. | No† |
 | `CADB0845` | `InlineFunctionUnavailableOnNode` | This node cannot compile a required function or trigger. Also a trigger body that no longer compiles after a column type change, which is not checked. HTTP 503. | Upgrade every node to the same build. Replace a trigger whose body no longer compiles. | After fix† |
 | `CADB0846` | `TriggerOwnerMissing` | The owner account of an inline trigger no longer exists, so its SQL cannot run. A new account with the same name does not inherit it. Also a trigger created with authentication off, which has no owner: after authentication is enabled, its nested SQL fails, even when a superuser fires it. A `BEFORE` trigger that only changes `NEW` still works. HTTP 403. | A superuser drops and recreates the trigger under an owner with the needed grants. | No† |
-| `CADB0848` | `InlineDefinitionRateExceeded` | A user who isn't a superuser ran more inline `CREATE [OR REPLACE] FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp` statements than `max_inline_definitions_per_user_per_minute` (default 60). Each node counts separately. HTTP 429. | Wait for the time that the message gives. | After fix† |
+| `CADB0848` | `InlineDefinitionRateExceeded` | A user who isn't a superuser ran more inline function, trigger, and procedure definitions than `max_inline_definitions_per_user_per_minute` (default 60). Each node counts separately. HTTP 429. | Wait for the time that the message gives. | After fix† |
+| `CADB0851` | `ProcedureAlreadyExists` | A procedure or a function already has the name. They share one namespace. | Pick another name, or use `CREATE OR REPLACE PROCEDURE`. | No† |
+| `CADB0852` | `ProcedureOwnerMissing` | The inline procedure has no owner, or its owner was dropped, and authentication is on. HTTP 403. | A superuser runs `ALTER PROCEDURE name OWNER TO user`. | No† |
+
+### Schema editions and node builds
+
+For the workflow, use the `camusdb-migrations-and-recovery` skill. The docs page
+`error-codes` lists only `CADB0856`. The others are in the page `schema-editions`,
+without a name. The names here come from the engine source.
+
+| Code | Name | Meaning | Typical fix | Retry |
+| --- | --- | --- | --- | --- |
+| `CADB0853` | `EditionNotSelectable` | The request names an edition that it can't use, such as a retired one. | Run `SHOW EDITIONS`, then use a current edition in the connection string. | No† |
+| `CADB0854` | `EditionAlreadyExists` | The edition name was already used in this database. | Choose a new name. | No† |
+| `CADB0856` | `NodeBuildTooOld` | A node's build can't apply this schema change: an edition, an inline procedure, or an `EXECUTE` change for `PUBLIC`. For `BEGIN EDITION`, also a node that didn't respond. The message names the nodes. HTTP 409, gRPC `FAILED_PRECONDITION`. | Upgrade or start those nodes, then retry. | After fix† |
+| `CADB0857` | `ComputedColumnValueInvalid` | A `USING` expression of the edition could not compute a value. | Correct the data, or the expression. Run the edition block again. | No† |
+| `CADB0858` | `EditionPreviousRefused` | The deadline closed the previous edition, and the request still uses it. | Deploy the new application version, or set a new deadline. | No† |
+| `CADB0859` | `EditionInUse` | `COMPLETE EDITION` found recent requests that use the previous edition, or a node that it can't reach. | Stop the old clients, wait, then retry. | After fix† |

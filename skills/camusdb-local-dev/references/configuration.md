@@ -101,12 +101,11 @@ The full table, with every tuning key, is at https://camusdb.github.io/docs/conf
   6.25% of the managed heap. From a 2 GiB heap, one actor can cache up to four even shares, so the
   actor caches together can reach four times that budget. `dev` is slower once the working set
   exceeds the cache. Explicit `kahuna.max_bytes_per_actor` and `kahuna.max_entries_per_actor` win.
-- The docs and the engine disagree on the GC under `dev`. The configuration docs say
-  `memory_profile` changes only the four cache sizes, and the server GC stays the default until you
-  set `DOTNET_gcServer=0`. The engine source also switches a `dev` node to workstation GC: the
-  server starts itself again as a child process with `DOTNET_gcServer=0`, unless you set
-  `DOTNET_gcServer` yourself. Check the startup banner line `Memory profile: ...`, which names
-  the GC.
+- `memory_profile: dev` also selects the workstation GC. `prod` uses the server GC, with one heap
+  for each core. To select it, a `dev` server starts itself again as a child process, so a process
+  list shows two processes. `DOTNET_gcServer` overrides the profile: `1` is the server GC, and `0`
+  is the workstation GC. The startup line `Memory profile: dev (...)` names the workstation GC when
+  it is active.
 - The shipped server turns off .NET dynamic GC adaptation. With `DOTNET_GCDynamicAdaptationMode=1`,
   server GC, and short write batching cycles, the server logs a startup warning. To run with
   adaptation, set `kahuna.key_value_write_precise_wake: false` and keep

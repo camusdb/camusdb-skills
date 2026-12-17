@@ -168,10 +168,9 @@ SELECT t.id, n FROM tasks AS t, generate_series(1, t.repetitions) AS n;
   for `generate_series`, `jsonb_each(t.payload)` and the other `jsonb_*` table
   functions, and extension table functions. The function then runs for each left
   row. An argument without column references runs once.
-- The docs disagree on whether a table-function argument inside a subquery can
-  read a column of the outer query, as in
-  `EXISTS (SELECT 1 FROM generate_series(1, t.n) AS g WHERE g = 2)`. Test it before
-  you rely on it. The direct form `FROM t, generate_series(1, t.n)` works.
+- In a subquery, a table-function argument can also read a column of the outer
+  query, as in `EXISTS (SELECT 1 FROM generate_series(1, t.n) AS g WHERE g = 2)`.
+  This works in `EXISTS`, `IN`, a scalar subquery, and a `LATERAL` body.
 - One read of a table function makes at most `max_table_function_rows` rows
   (default 5,000,000), or the statement fails with `CADB0561`. Each left row
   starts a new count.

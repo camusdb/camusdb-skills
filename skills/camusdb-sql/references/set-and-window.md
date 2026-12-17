@@ -320,4 +320,3 @@ One read of a function in `FROM` makes at most `max_table_function_rows` rows
 | `unnest`, `generate_subscripts`, `regexp_matches`, `regexp_split_to_table` in `FROM` | `CADB0533`. |
 | A scalar function in `FROM`, such as `FROM upper('a')` | `CADB0400`. |
 | An unknown name, such as `FROM no_such_function(1)` | `CADB0400`. |
-| An outer name of a subquery inside a table-function argument | The docs disagree. Test it first. See [ctes-and-lateral.md](ctes-and-lateral.md). |

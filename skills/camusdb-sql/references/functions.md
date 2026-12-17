@@ -294,9 +294,10 @@ column default, and an assignment accept these forms:
 The result is UTC. Text with no zone is read as UTC. For another format, use
 `to_timestamp(text, pattern)`.
 
-The docs disagree on the space. `functions-datetime` says that a space returns
-`CADB0400` also in `CAST`. `data-types` and `functions-conversion` say that `CAST`
-accepts it. Write `T` when you can.
+Date functions, such as `date_trunc`, are stricter with a string argument. A
+timestamp string needs `T` and a UTC marker or an offset. A space, or no offset,
+returns `CADB0400`. Use a typed literal there:
+`date_trunc('day', TIMESTAMP '2026-03-15 12:00')`.
 
 ```sql
 SELECT date_add('2024-06-15', 1, 'day');            -- 2024-06-16T00:00:00Z
